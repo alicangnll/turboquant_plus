@@ -142,6 +142,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_TURBO_WHT                   2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1494,5 +1495,13 @@ typedef struct {
 typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
+
+typedef struct {
+    int64_t  n_elements;   // product of all dims (contiguous row-major, ne0 fastest)
+    int32_t  direction;    // 0 = forward, 1 = inverse
+    int32_t  group_size;   // 64 or 128, matches ggml_turbo_wht op_params
+    int32_t  head_dim;     // src->ne[0]; groups stride within each head row
+    int32_t  has_scale;    // 1 = buffer(3) is turbo_innerq_scale_inv (F32)
+} ggml_metal_kargs_turbo_wht;
 
 #endif // GGML_METAL_IMPL

@@ -849,6 +849,39 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, F8_E4M3)
 
+    // TurboQuant3 KV cache types (always enabled)
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, TURBO3_0)
+
+    // Mixed turbo3/q8_0 KV cache types
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0,     TURBO3_0)
+
+    // TurboQuant2 KV cache types (always enabled)
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, TURBO2_0)
+
+    // Mixed turbo2/q8_0 KV cache types
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0,     TURBO2_0)
+
+    // Mixed turbo3/turbo2 KV cache types
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, TURBO2_0)
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, TURBO3_0)
+
+    // TurboQuant4 KV cache types (always enabled)
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, TURBO4_0)
+
+    // Mixed turbo4/q8_0 KV cache types
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, Q8_0)
+    FATTN_VEC_CASES_ALL_D(Q8_0,     TURBO4_0)
+
+    // Mixed turbo4/turbo3 KV cache types
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, TURBO3_0)
+    FATTN_VEC_CASES_ALL_D(TURBO3_0, TURBO4_0)
+
+    // Mixed turbo4/turbo2 KV cache types
+    FATTN_VEC_CASES_ALL_D(TURBO4_0, TURBO2_0)
+    FATTN_VEC_CASES_ALL_D(TURBO2_0, TURBO4_0)
+
     return nullptr;
 }
 
@@ -892,6 +925,10 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_F8_E4M3:
+            return true;
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO2_0:
+        case GGML_TYPE_TURBO4_0:
             return true;
         default:
             return false;
@@ -989,6 +1026,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
+        case 640:
+            // Padded turbo KV cache for GLM-4.7 Flash (K head_dim=576 zero-padded to 640).
+            if (V->ne[0] != 512) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+            if (!gqa_opt_applies) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+            break;
         default:
             return BEST_FATTN_KERNEL_NONE;
     }
@@ -1035,6 +1081,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // which has only the ncols2 = 4 and 16 variants for DKQ=576 and does not read K/V through kv_rows
     if (K->ne[0] == 576 && !V_is_K_view) {
         return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
+    }
+
+    // TurboQuant+ types require VEC path (MMA/WMMA kernels have no turbo dequant):
+    const bool K_is_turbo = K->type == GGML_TYPE_TURBO2_0 || K->type == GGML_TYPE_TURBO3_0 || K->type == GGML_TYPE_TURBO4_0;
+    const bool V_is_turbo = V->type == GGML_TYPE_TURBO2_0 || V->type == GGML_TYPE_TURBO3_0 || V->type == GGML_TYPE_TURBO4_0;
+    if (K_is_turbo || V_is_turbo) {
+        // turbo3/turbo2 VEC kernels are instantiated for D in {64, 128, 256}
+        if (K_is_turbo && K->ne[0] % 64 != 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (V_is_turbo && V->ne[0] % 64 != 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return can_use_vector_kernel ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
     }
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows

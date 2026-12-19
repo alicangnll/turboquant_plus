@@ -386,6 +386,71 @@ kernel void kernel_flash_attn_ext_vec(
                     } else {
                         device const kd4_t * pk = (device const kd4_t *) (k + ((ic + NE*cc + ty)*args.nb11));
 
+#if TURBO_USE_4MAG && TURBO_FUSED_BLOCK_DOT
+                        if (is_same<kd4_t, block_turbo3_0>::value) {
+                            // FUSED BLOCK DOT: flip computation order for block_turbo3_0 only.
+                            // Instead of per-element: score += centroid[idx] * norm * Q[j]
+                            // Do per-centroid: score += mag[c] * norm * sum(Q[j] where mi[j]==c)
+                            {
+                            FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                const short i = ii*NL + tx;
+                                const short blk_idx = i / nl_k;
+                                const short il = i % nl_k;
+
+                                device const block_turbo3_0 * xb = ((device const block_turbo3_0 *)pk) + blk_idx;
+                                const float norm = float(xb->norm);
+                                const uint8_t qb = xb->qs[il];
+                                const uint8_t sb = xb->signs[il >> 1];
+                                const int sshift = (il & 1) << 2;
+
+                                // Extract magnitude indices (with XOR sign reversal)
+                                const uint8_t s0 = (sb >> (sshift    )) & 1;
+                                const uint8_t s1 = (sb >> (sshift + 1)) & 1;
+                                const uint8_t s2 = (sb >> (sshift + 2)) & 1;
+                                const uint8_t s3 = (sb >> (sshift + 3)) & 1;
+
+                                const uint mi0 = uint((qb      ) & 0x03) ^ (s0 ? 0u : 3u);
+                                const uint mi1 = uint((qb >> 2) & 0x03) ^ (s1 ? 0u : 3u);
+                                const uint mi2 = uint((qb >> 4) & 0x03) ^ (s2 ? 0u : 3u);
+                                const uint mi3 = uint((qb >> 6)       ) ^ (s3 ? 0u : 3u);
+
+                                // Sign multipliers (branchless: 2*s - 1)
+                                const float sg0 = 2.0f * float(s0) - 1.0f;
+                                const float sg1 = 2.0f * float(s1) - 1.0f;
+                                const float sg2 = 2.0f * float(s2) - 1.0f;
+                                const float sg3 = 2.0f * float(s3) - 1.0f;
+
+                                // Q values for this thread's 4 elements
+                                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                                    const float4 qv = (float4) sq4[qq*PK4 + i];
+
+                                    float score = 0.0f;
+                                    for (uint c = 0; c < 4; c++) {
+                                        float signed_q_sum =
+                                            qv.x * sg0 * float(mi0 == c) +
+                                            qv.y * sg1 * float(mi1 == c) +
+                                            qv.z * sg2 * float(mi2 == c) +
+                                            qv.w * sg3 * float(mi3 == c);
+
+                                        score += float(turbo_mag_3bit_h[c]) * signed_q_sum;
+                                    }
+
+                                    mqk[qq][cc] += score * norm;
+                                }
+                            }
+                            }
+                        } else {
+                            // Fallback to standard dequantizer for non-turbo3 types
+                            k4_t mk;
+                            FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                                const short i = ii*NL + tx;
+                                fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
+                                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                                    mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
+                                }
+                            }
+                        }
+#else
                         k4_t mk;
 
                         FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
@@ -397,6 +462,7 @@ kernel void kernel_flash_attn_ext_vec(
                                 mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
                             }
                         }
+#endif
                     }
 
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
@@ -539,6 +605,20 @@ kernel void kernel_flash_attn_ext_vec(
                     }
                 } else {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+#if TURBO_SPARSE_V
+                        // SPARSE V DEQUANT: skip V for positions with negligible *relative* mass.
+                        // ss[] holds exp(s-M) (unnormalized softmax weight). Comparing to a fixed
+                        // absolute epsilon breaks short-context / early-token cases (garbled output).
+                        // With S = running softmax denominator after this tile, vs/S_run <= vs/S_final,
+                        // so vs < eps*S_run => vs/S_final < eps - safe to omit vs*V.
+                        const float attn_weight = float(ss[NE*cc + ty]);
+                        // continue only when every accumulated query row's weight is negligible
+                        bool skip_all = true;
+                        for (short qq = 0; qq < Q; ++qq) {
+                            skip_all = skip_all && (attn_weight < TURBO_SPARSE_V_THRESHOLD * S[qq]);
+                        }
+                        if (S[0] > 0.0f && skip_all) continue;
+#endif
                         device const vd4_t * pv4 = (device const vd4_t *) (v + ((ic + NE*cc + ty)*args.nb21));
 
                         FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
