@@ -173,7 +173,7 @@ static int64_t llama_get_device_memory_budget() {
     ULONGLONG total_kb = 0;
     GetPhysicallyInstalledSystemMemory(&total_kb);
     if (total_kb > 0) {
-        return (int64_t)(total_kb / 1024) * 75 / 100 / (1024 * 1024);
+        return (int64_t)(total_kb / 1024) * 75 / 100;
     }
 #endif
     return 16384;
