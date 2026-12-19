@@ -100,6 +100,7 @@ extern "C" {
     GGML_BACKEND_API int ggml_cpu_has_sve        (void);
     GGML_BACKEND_API int ggml_cpu_get_sve_cnt    (void);  // sve vector length in bytes
     GGML_BACKEND_API int ggml_cpu_has_sme        (void);
+    GGML_BACKEND_API int ggml_cpu_has_sme2       (void);
     // other
     GGML_BACKEND_API int ggml_cpu_has_riscv_v    (void);
     GGML_BACKEND_API int ggml_cpu_get_rvv_vlen   (void);  // risc-v vector length in bytes
@@ -138,12 +139,6 @@ extern "C" {
     GGML_BACKEND_API void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref);
 
     GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cpu_reg(void);
-
-    // TQR (TurboQuant Repack) Hijacking API
-    GGML_BACKEND_API void ggml_cpu_repack_register_tqr(void * addr, size_t size);
-    GGML_BACKEND_API void ggml_cpu_repack_unregister_tqr(void);
-    GGML_BACKEND_API bool ggml_cpu_repack_is_hijacked(void);
-    GGML_BACKEND_API void * ggml_cpu_repack_get_tqr_addr(void);
 
     GGML_BACKEND_API void ggml_cpu_fp32_to_fp32(const float *,       float *, int64_t);
     GGML_BACKEND_API void ggml_cpu_fp32_to_i32 (const float *,     int32_t *, int64_t);
