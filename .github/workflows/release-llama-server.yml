@@ -1,0 +1,208 @@
+name: Release TurboQuant llama-server
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish assets to (leave empty for dry-run artifact build)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+            cmake_args: >-
+              -DGGML_METAL=ON
+              -DGGML_METAL_EMBED_LIBRARY=ON
+              -DGGML_NATIVE=OFF
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+            rpath: '@executable_path;@loader_path'
+            archive_name: turboquant-llama-macos-arm64.tar.gz
+            platform: macos
+
+          - target: linux-x64
+            os: ubuntu-24.04
+            cmake_args: >-
+              -DGGML_NATIVE=OFF
+              -DGGML_OPENMP=ON
+            rpath: '$ORIGIN'
+            archive_name: turboquant-llama-linux-x64.tar.gz
+            platform: linux
+
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            cmake_args: >-
+              -DGGML_NATIVE=OFF
+              -DGGML_OPENMP=ON
+            rpath: '$ORIGIN'
+            archive_name: turboquant-llama-linux-arm64.tar.gz
+            platform: linux
+
+          - target: windows-x64
+            os: windows-2022
+            cmake_args: >-
+              -DGGML_NATIVE=OFF
+            rpath: ''
+            archive_name: turboquant-llama-windows-x64.zip
+            platform: windows
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure and build (macOS / Linux)
+        if: matrix.platform != 'windows'
+        shell: bash
+        env:
+          CMAKE_EXTRA_ARGS: ${{ matrix.cmake_args }}
+          INSTALL_RPATH: ${{ matrix.rpath }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          cmake -S llama-cpp-turboquant -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_INSTALL_RPATH="${INSTALL_RPATH}" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            ${CMAKE_EXTRA_ARGS}
+          cmake --build build --target llama-server llama-cli llama-bench --parallel
+
+      - name: Configure and build (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S llama-cpp-turboquant -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_NATIVE=OFF `
+            -DLLAMA_OPENSSL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build --config Release --target llama-server llama-cli llama-bench --parallel
+
+      - name: Stage, verify relocatability, and package (macOS / Linux)
+        if: matrix.platform != 'windows'
+        shell: bash
+        env:
+          TARGET_NAME: ${{ matrix.target }}
+          ARCHIVE_NAME: ${{ matrix.archive_name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="dist/turboquant-llama-${TARGET_NAME}"
+          mkdir -p "${STAGE_DIR}"
+
+          cp -a build/bin/llama-server build/bin/llama-cli build/bin/llama-bench "${STAGE_DIR}/"
+          if [[ "${PLATFORM}" == "macos" ]]; then
+            cp -a build/bin/lib*.dylib "${STAGE_DIR}/"
+          else
+            cp -a build/bin/lib*.so* "${STAGE_DIR}/"
+          fi
+          cp llama-cpp-turboquant/LICENSE "${STAGE_DIR}/LICENSE"
+
+          # Relocation smoke test outside the build directory without LD/DYLD overrides
+          RELOC_DIR="$(mktemp -d)"
+          cp -a "${STAGE_DIR}/." "${RELOC_DIR}/"
+          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
+            "${RELOC_DIR}/llama-server" --version
+          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
+            "${RELOC_DIR}/llama-server" --help | grep -q "turbo3"
+          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
+            "${RELOC_DIR}/llama-server" --help | grep -q -- "--no-turbo-async"
+          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
+            "${RELOC_DIR}/llama-server" --help | grep -q -- "--lazy-mode"
+          rm -rf "${RELOC_DIR}"
+
+          mkdir -p artifacts
+          tar -czf "artifacts/${ARCHIVE_NAME}" -C dist "turboquant-llama-${TARGET_NAME}"
+          ls -lh "artifacts/${ARCHIVE_NAME}"
+
+      - name: Stage, verify relocatability, and package (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = if (Test-Path "build/bin/Release") { "build/bin/Release" } else { "build/bin" }
+          $stageDir = "dist/turboquant-llama-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item "$binDir/llama-server.exe" $stageDir/
+          Copy-Item "$binDir/llama-cli.exe" $stageDir/
+          Copy-Item "$binDir/llama-bench.exe" $stageDir/
+          Copy-Item "$binDir/*.dll" $stageDir/
+          Copy-Item "llama-cpp-turboquant/LICENSE" "$stageDir/LICENSE"
+
+          # Relocation smoke test in a fresh temp directory
+          $relocDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tq-reloc-" + [System.Guid]::NewGuid().ToString("N"))
+          Copy-Item -Recurse -Force $stageDir $relocDir
+          & "$relocDir/llama-server.exe" --version
+          $helpOut = & "$relocDir/llama-server.exe" --help
+          if (-not ($helpOut -match "turbo3")) { throw "Missing turbo3 in llama-server --help" }
+          if (-not ($helpOut -match "--no-turbo-async")) { throw "Missing --no-turbo-async in llama-server --help" }
+          if (-not ($helpOut -match "--lazy-mode")) { throw "Missing --lazy-mode in llama-server --help" }
+          Remove-Item -Recurse -Force $relocDir
+
+          New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
+          Compress-Archive -Path $stageDir -DestinationPath "artifacts/${{ matrix.archive_name }}" -Force
+          Get-Item "artifacts/${{ matrix.archive_name }}" | Format-List Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: turboquant-llama-${{ matrix.target }}
+          path: artifacts/${{ matrix.archive_name }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum turboquant-llama-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/turboquant-llama-macos-arm64.tar.gz
+            release-assets/turboquant-llama-linux-x64.tar.gz
+            release-assets/turboquant-llama-linux-arm64.tar.gz
+            release-assets/turboquant-llama-windows-x64.zip
+            release-assets/SHA256SUMS.txt

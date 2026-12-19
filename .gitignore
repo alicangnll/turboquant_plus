@@ -38,4 +38,6 @@ docs/archive/
 .claudeignore
 *.tqr
 *.txt
+!llama-cpp-turboquant/**/CMakeLists.txt
+!llama-cpp-turboquant/ggml/src/ggml-vulkan/cmake/shaderc/sources.json
 llama-cpp-turboquant-original/
