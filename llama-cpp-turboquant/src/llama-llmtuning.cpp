@@ -239,12 +239,22 @@ void llama_layer_prefetcher::unload_partial(int il, bool attn, bool ffn) {
         llama_unload_tensor(layer.wv);
         llama_unload_tensor(layer.wo);
         llama_unload_tensor(layer.wqkv);
+        llama_unload_tensor(layer.wqkv_gate);
+        llama_unload_tensor(layer.ssm_in);
+        llama_unload_tensor(layer.ssm_out);
         llama_unload_tensor(layer.attn_norm);
     }
     if (ffn) {
         llama_unload_tensor(layer.ffn_gate);
         llama_unload_tensor(layer.ffn_down);
         llama_unload_tensor(layer.ffn_up);
+        llama_unload_tensor(layer.ffn_gate_exps);
+        llama_unload_tensor(layer.ffn_down_exps);
+        llama_unload_tensor(layer.ffn_up_exps);
+        llama_unload_tensor(layer.ffn_gate_up_exps);
+        llama_unload_tensor(layer.ffn_gate_shexp);
+        llama_unload_tensor(layer.ffn_down_shexp);
+        llama_unload_tensor(layer.ffn_up_shexp);
         llama_unload_tensor(layer.ffn_norm);
     }
 }
@@ -296,12 +306,22 @@ void llama_layer_prefetcher::worker_loop() {
             llama_prefetch_tensor(layer.wv);
             llama_prefetch_tensor(layer.wo);
             llama_prefetch_tensor(layer.wqkv);
+            llama_prefetch_tensor(layer.wqkv_gate);
+            llama_prefetch_tensor(layer.ssm_in);
+            llama_prefetch_tensor(layer.ssm_out);
             llama_prefetch_tensor(layer.attn_norm);
         }
         if (job.ffn) {
             llama_prefetch_tensor(layer.ffn_gate);
             llama_prefetch_tensor(layer.ffn_down);
             llama_prefetch_tensor(layer.ffn_up);
+            llama_prefetch_tensor(layer.ffn_gate_exps);
+            llama_prefetch_tensor(layer.ffn_down_exps);
+            llama_prefetch_tensor(layer.ffn_up_exps);
+            llama_prefetch_tensor(layer.ffn_gate_up_exps);
+            llama_prefetch_tensor(layer.ffn_gate_shexp);
+            llama_prefetch_tensor(layer.ffn_down_shexp);
+            llama_prefetch_tensor(layer.ffn_up_shexp);
             llama_prefetch_tensor(layer.ffn_norm);
         }
 

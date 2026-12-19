@@ -686,14 +686,38 @@ llama_context::llama_context(
 
     // If ALL model layer weights are on GPU (non-host) buffers, the CPU async
     // pipeline (prefetch/unload/compress) has no host RAM weights to manage.
+    // Scan attention, FFN, MoE expert, and SSM tensors across all layers so
+    // partial GPU offload, hybrid SSM layers, and CPU_REPACK buffers don't cause
+    // a false GPU-only skip.
     if (use_async && !model.layers.empty()) {
-        const struct ggml_tensor * probe = nullptr;
+        bool has_host_weights = false;
+        auto check_host = [&](const struct ggml_tensor * t) {
+            if (t && t->buffer && ggml_backend_buffer_is_host(t->buffer)) {
+                has_host_weights = true;
+            }
+        };
         for (const auto & layer : model.layers) {
-            if (layer.wq)   { probe = layer.wq;   break; }
-            if (layer.wqkv) { probe = layer.wqkv; break; }
-            if (layer.wk)   { probe = layer.wk;   break; }
+            check_host(layer.wq);
+            check_host(layer.wk);
+            check_host(layer.wv);
+            check_host(layer.wo);
+            check_host(layer.wqkv);
+            check_host(layer.wqkv_gate);
+            check_host(layer.ssm_in);
+            check_host(layer.ssm_out);
+            check_host(layer.ffn_gate);
+            check_host(layer.ffn_down);
+            check_host(layer.ffn_up);
+            check_host(layer.ffn_gate_exps);
+            check_host(layer.ffn_down_exps);
+            check_host(layer.ffn_up_exps);
+            check_host(layer.ffn_gate_up_exps);
+            check_host(layer.ffn_gate_shexp);
+            check_host(layer.ffn_down_shexp);
+            check_host(layer.ffn_up_shexp);
+            if (has_host_weights) break;
         }
-        if (probe && probe->buffer && !ggml_backend_buffer_is_host(probe->buffer)) {
+        if (!has_host_weights) {
             LLAMA_LOG_INFO("%s: TurboQuant: All layer weights are on GPU — "
                            "skipping CPU async pipeline (no RAM to manage).\n", __func__);
             use_async = false;
