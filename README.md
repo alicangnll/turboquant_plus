@@ -194,16 +194,35 @@ The demo scripts compile the engine, present a model menu, download if needed, r
 
 ---
 
-## Supported Models
+## Supported Models (Updated to `llama.cpp` `b13494`)
 
 | Model | Disk size | Notes |
 |---|---|---|
+| **Qwen4-35B-A3B** (`UD-IQ2_XXS`) | ~22 GB (11 GB Engram lazy-loaded) | Native `qwen4exp` + `--lazy-mode` + `draft-mtp` + QSA sparse attention; **196K ctx on 16 GB M4** (`turbo4/turbo3`, `--no-turbo-async`, 12.7 GB RSS, 264 tok/s prefill @ 11K, 39.7 tok/s decode, 100% needle recall) |
+| **Inkling-2-Mini-Uncensored** (`AD-IQ2_M`) | ~8.7 GB | Native `inkling2_loop` (26.4B MoE / 3.4B active); fits 16 GB RAM with 256K+ ctx via `turbo4/turbo3` |
+| **Muse-Glimmer-1.5-30B-Uncensored** (`IQ2_M`) | ~9.9 GB | Native `muse-glimmer` (30B dense, 2 KV heads); up to 512K–1M ctx via `turbo4/turbo2` |
 | Llama 3.1 8B Instruct Q4_K_M | ~5 GB | Default; fits 16 GB RAM |
 | Qwen 2.5 32B Instruct Q4_K_M | ~20 GB | Needs 24 GB+ with TurboTuning |
 | Command R+ 104B Q2_K | ~43 GB | Needs 16 GB+ with TurboTuning |
 | GPT 20B Q4_K_M | ~12 GB | No chat template |
-| Gemma 4 31B Q4_K_M | ~18 GB | macOS only |
+| Gemma 4 31B Q4_K_M | ~18 GB | Native `gemma4` |
 | Qwen 2.5 Coder 7B Q4_K_M | ~5 GB | Code tasks |
+
+### Prebuilt Release Packages & `qwen4-mac` Integration
+
+Prebuilt `llama-server`, `llama-cli`, and `llama-bench` bundles (self-contained with `@executable_path` / `$ORIGIN` RPATH) are published under [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases):
+
+- `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal, embedded kernels)
+- `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
+- `turboquant-llama-windows-x64.zip`
+
+For models that already fit in RAM (such as 16 GB MoE models), pass `--no-turbo-async` alongside `--cache-type-k turbo4 --cache-type-v turbo3` to get 2.5–4× KV compression at full RAM decode speed without SSD weight eviction. With [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac), simply run:
+
+```bash
+qwen4 engine turboquant   # Auto-downloads OS-appropriate release to ~/.local/lib/turboquant/
+qwen4 profile max16       # 196K–256K context with turbo4/turbo3 KV on 16 GB machines
+qwen4 engine default      # Switch back to stock llama-server anytime for short/2-bit speed
+```
 
 ---
 

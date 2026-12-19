@@ -183,17 +183,35 @@ cd ..
 
 ## Desteklenen Modeller
 
-Demo betikleri aşağıdaki modeller için önceden yapılandırılmış profiller içerir:
+Demo betikleri ve güncel **`llama.cpp` `b13494`** tabanı aşağıdaki modeller için destek sunar:
 
 | Model | Boyut | GGUF Quant | Notlar |
 |---|---|---|---|
+| **Qwen4-35B-A3B** | ~22 GB (Engram lazy-load) | UD-IQ2_XXS | `qwen4exp` + `--lazy-mode` + `draft-mtp` + QSA; **16 GB M4'te 196K context** (`turbo4/turbo3`, `--no-turbo-async`, 12.7 GB RSS, 264 tok/s prefill @ 11K, 39.7 tok/s decode, %100 iğne hatırlama) |
+| **Inkling-2-Mini-Uncensored** | ~8.7 GB | AD-IQ2_M | `inkling2_loop` (26.4B MoE / 3.4B aktif); 16 GB'ta 256K+ context |
+| **Muse-Glimmer-1.5-30B-Uncensored** | ~9.9 GB | IQ2_M | `muse-glimmer` (30B dense, 2 KV head); `turbo4/turbo2` ile 512K–1M bandı |
 | Llama 3.1 8B Instruct | ~5 GB | Q4_K_M | Varsayılan seçim |
 | Qwen 2.5 32B Instruct | ~20 GB | Q4_K_M | 32GB+ RAM gerekli |
 | Command R+ 104B | ~43 GB | Q2_K | Ekstra — 64GB+ gerekli |
 | Qwen 2.5 0.5B Instruct | ~400 MB | Q4_K_M | Hızlı test |
 | GPT 20B (OpenAI OSS) | ~12 GB | Q4_K_M | Sohbet şablonu yok |
-| Gemma 4 31B (Google) | ~18 GB | Q4_K_M | Yalnızca macOS |
+| Gemma 4 31B (Google) | ~18 GB | Q4_K_M | Native `gemma4` |
 | Qwen 2.5 Coder 7B | ~5 GB | Q4_K_M | Kod odaklı |
+
+### Hazır Release Paketleri & `qwen4-mac` Entegrasyonu
+
+İşletim sistemine özel derlenmiş `llama-server`, `llama-cli` ve `llama-bench` paketleri [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases) altında yayınlanır:
+- `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal)
+- `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
+- `turboquant-llama-windows-x64.zip`
+
+RAM'e zaten sığan 16 GB MoE modellerinde SSD ağırlık değişimi olmadan sadece KV sıkıştırması kullanmak için `--no-turbo-async` bayrağını ekleyin. [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac) ile tek komutla kurulur:
+
+```bash
+qwen4 engine turboquant   # İşletim sistemine uygun derlenmiş release paketini otomatik indirir
+qwen4 profile max16       # 16 GB sistemlerde turbo4/turbo3 KV ile 196K–256K context
+qwen4 engine default      # Kısa/2-bit maksimum hız için standart llama-server'a geri döner
+```
 
 ## Kilometre Taşları
 

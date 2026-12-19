@@ -65,8 +65,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
+        // TurboQuant+ stores K/V in WHT-rotated space, whereas the k-pool indexer reads raw/pooled
+        // keys directly via get_rows without inverse WHT. Keep the tiny indexer cache unrotated.
+        const ggml_type idx_type_k = (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0)
+            ? GGML_TYPE_Q8_0 : type_k;
+        const ggml_type idx_type_v = (type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0)
+            ? GGML_TYPE_Q8_0 : type_v;
+
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, idx_type_k, idx_type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}

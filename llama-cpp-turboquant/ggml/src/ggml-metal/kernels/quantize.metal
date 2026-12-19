@@ -562,6 +562,9 @@ template [[host_name("kernel_get_rows_iq1_m")]]   kernel get_rows_q_t kernel_get
 template [[host_name("kernel_get_rows_iq4_nl")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_nl,  2,     dequantize_iq4_nl>;
 template [[host_name("kernel_get_rows_iq4_xs")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_xs,  QK_NL, dequantize_iq4_xs>;
 template [[host_name("kernel_get_rows_tq2_0")]]   kernel get_rows_q_t kernel_get_rows_q<block_tq2_0,   QK_NL, dequantize_tq2_0>;
+template [[host_name("kernel_get_rows_turbo2")]]  kernel get_rows_q_t kernel_get_rows_q<block_turbo2_0, 2, dequantize_turbo2_0>;
+template [[host_name("kernel_get_rows_turbo3")]]  kernel get_rows_q_t kernel_get_rows_q<block_turbo3_0, 2, dequantize_turbo3_0>;
+template [[host_name("kernel_get_rows_turbo4")]]  kernel get_rows_q_t kernel_get_rows_q<block_turbo4_0, 8, dequantize_turbo4_0>;
 
 template<typename TS, typename TI, short QK, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
 kernel void kernel_set_rows_q(
@@ -986,17 +989,17 @@ kernel void kernel_set_rows_turbo4(
 // TurboQuant3 set_rows instantiations (4x32-element blocks per 128-element group)
 typedef decltype(kernel_set_rows_turbo<int64_t, block_turbo3_0, QK_TURBO3, quantize_turbo3_0>) set_rows_turbo3_t;
 
-template [[host_name("kernel_set_rows_f32_i64_turbo3_0")]] kernel set_rows_turbo3_t kernel_set_rows_turbo<int64_t, block_turbo3_0, QK_TURBO3, quantize_turbo3_0>;
-template [[host_name("kernel_set_rows_f32_i32_turbo3_0")]] kernel set_rows_turbo3_t kernel_set_rows_turbo<int32_t, block_turbo3_0, QK_TURBO3, quantize_turbo3_0>;
+template [[host_name("kernel_set_rows_f32_i64_turbo3")]] kernel set_rows_turbo3_t kernel_set_rows_turbo<int64_t, block_turbo3_0, QK_TURBO3, quantize_turbo3_0>;
+template [[host_name("kernel_set_rows_f32_i32_turbo3")]] kernel set_rows_turbo3_t kernel_set_rows_turbo<int32_t, block_turbo3_0, QK_TURBO3, quantize_turbo3_0>;
 
 // TurboQuant2 set_rows instantiations (dedicated kernel, 4x32-element blocks, no signs)
 typedef decltype(kernel_set_rows_turbo2<int64_t>) set_rows_turbo2_t;
 
-template [[host_name("kernel_set_rows_f32_i64_turbo2_0")]] kernel set_rows_turbo2_t kernel_set_rows_turbo2<int64_t>;
-template [[host_name("kernel_set_rows_f32_i32_turbo2_0")]] kernel set_rows_turbo2_t kernel_set_rows_turbo2<int32_t>;
+template [[host_name("kernel_set_rows_f32_i64_turbo2")]] kernel set_rows_turbo2_t kernel_set_rows_turbo2<int64_t>;
+template [[host_name("kernel_set_rows_f32_i32_turbo2")]] kernel set_rows_turbo2_t kernel_set_rows_turbo2<int32_t>;
 
 // TurboQuant4 set_rows instantiations (dedicated kernel, 128-element blocks with QJL)
 typedef decltype(kernel_set_rows_turbo4<int64_t>) set_rows_turbo4_t;
 
-template [[host_name("kernel_set_rows_f32_i64_turbo4_0")]] kernel set_rows_turbo4_t kernel_set_rows_turbo4<int64_t>;
-template [[host_name("kernel_set_rows_f32_i32_turbo4_0")]] kernel set_rows_turbo4_t kernel_set_rows_turbo4<int32_t>;
+template [[host_name("kernel_set_rows_f32_i64_turbo4")]] kernel set_rows_turbo4_t kernel_set_rows_turbo4<int64_t>;
+template [[host_name("kernel_set_rows_f32_i32_turbo4")]] kernel set_rows_turbo4_t kernel_set_rows_turbo4<int32_t>;
