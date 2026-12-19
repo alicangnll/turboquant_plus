@@ -218,7 +218,7 @@ Demo betikleri ve güncel **`llama.cpp` `b13494`** tabanı aşağıdaki modeller
 İşletim sistemine özel derlenmiş `llama-server`, `llama-cli` ve `llama-bench` paketleri (`v1.2.0-b13494` itibarıyla) [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases) altında yayınlanır:
 - `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal)
 - `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
-- `turboquant-llama-windows-x64.zip` *(Windows MSVC CI düzeltmesi tamamlanıyor)*
+- `turboquant-llama-windows-x64.zip`
 
 [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac) içinde **TurboQuant+ artık varsayılan motordur** (`ENGINE=turboquant`); 16 GB RAM içi hız için `--no-turbo-async` varsayılan gelir, CPU/kısmi offload veya 70B+ modeller için `qwen4 llmtuning` anahtarı bulunur:
 

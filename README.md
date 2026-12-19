@@ -228,7 +228,7 @@ Prebuilt `llama-server`, `llama-cli`, and `llama-bench` bundles (self-contained 
 
 - `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal, embedded kernels)
 - `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
-- `turboquant-llama-windows-x64.zip` *(Windows MSVC support being finalized in CI)*
+- `turboquant-llama-windows-x64.zip`
 
 In [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac), **TurboQuant+ is the default engine** (`ENGINE=turboquant`) with `--no-turbo-async` by default for 16 GB RAM-resident speed, plus a dedicated `qwen4 llmtuning` toggle for CPU/partial-offload or 70B+ models:
 

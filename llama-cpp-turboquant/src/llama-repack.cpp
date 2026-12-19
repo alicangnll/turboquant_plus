@@ -5,15 +5,18 @@
 #include "llama-llmtuning.h"
 #include <fstream>
 #include <iostream>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <vector>
 #include <string>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // TQR Format:
 // [Magic: 4][Version: 4][Count: 4]
@@ -107,6 +110,10 @@ bool llama_model_repack_save(struct llama_model * model, const char * filename) 
 }
 
 bool llama_model_repack_load(struct llama_model * model, const char * filename) {
+#if defined(_WIN32)
+    (void)model; (void)filename;
+    return false; // TQR mmap-based loading is not supported on Windows
+#else
     int fd = open(filename, O_RDONLY);
     if (fd < 0) return false;
 
@@ -181,9 +188,14 @@ bool llama_model_repack_load(struct llama_model * model, const char * filename) 
     }
 
     return true;
+#endif
 }
 
 void * llama_mmap_file(const char * filename, size_t * size) {
+#if defined(_WIN32)
+    (void)filename; (void)size;
+    return nullptr; // TQR mmap-based loading is not supported on Windows
+#else
     int fd = open(filename, O_RDONLY);
     if (fd < 0) return nullptr;
 
@@ -200,4 +212,5 @@ void * llama_mmap_file(const char * filename, size_t * size) {
     if (size) *size = st.st_size;
 
     return addr;
+#endif
 }
