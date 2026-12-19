@@ -220,7 +220,7 @@ The demo scripts compile the engine, present a model menu, download if needed, r
 | **Muse-Glimmer-1.5-30B** | 39 SWA (2048) + 13 global (2 KV heads) | 1M (`1,048,576`) | ~3.0 GiB | Lowest KV footprint (512K fits 16 GB on paper), dense 30B decode speed |
 | **Gemma 4 26B-A4B** | Interleaved SWA (1024) + global K=V (`head_dim=512`) | **256K** (`262,144`) | N/A (capped at 256K) | Native training limit is 256K |
 
-> **Reality check for 1M context:** Memory math holds on 24–32 GB unified memory machines, but full-1M prefill on a base M4 takes hours (making prompt caching essential), decode speed drops with full-cache scan bandwidth, and exact needle accuracy with `turbo4/turbo3` has so far been live-verified up to 11K tokens (256K–1M RULER/needle benchmarks are still to be run).
+> **Reality check for 1M context:** Memory math holds on 24–32 GB unified memory machines, and exact needle-in-a-haystack recall with `turbo4/turbo3` + Metal QSA `use_sparse` has been **live-verified up to 128K (`126,637` tokens @ `216.6 tok/s` prefill, `38.92 tok/s` decode, 100% exact match on 16 GB M4)**. However, full-1M prefill on a base M4 takes hours (making prompt caching essential) and 256K–1M RULER/needle benchmarks are still to be run.
 
 ### Prebuilt Release Packages & `qwen4-mac` Integration
 
@@ -230,13 +230,18 @@ Prebuilt `llama-server`, `llama-cli`, and `llama-bench` bundles (self-contained 
 - `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
 - `turboquant-llama-windows-x64.zip`
 
-In [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac), **TurboQuant+ is the default engine** (`ENGINE=turboquant`) with `--no-turbo-async` by default for 16 GB RAM-resident speed, plus a dedicated `qwen4 llmtuning` toggle for CPU/partial-offload or 70B+ models:
+In [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac), **TurboQuant+ is the default engine** (`ENGINE=turboquant`). Install in one command via **Homebrew** (macOS Apple Silicon / Linuxbrew) or `install.sh` / `install.ps1`:
 
 ```bash
-qwen4 engine turboquant            # Default: auto-downloads OS-appropriate release + sets 196K–256K ctx
-qwen4 engine turboquant --update   # Force re-download the latest prebuilt release
+# Install via Homebrew:
+brew install alicangnll/tap/qwen4
+
+# Setup & daily controls:
+qwen4 engine turboquant            # Auto-downloads OS-appropriate release + sets 160K–256K ctx
+qwen4 upgrade                      # Auto-updates both qwen4 CLI (brew) & latest TurboQuant+ release
+qwen4 context 160k                 # Set custom context window (64k / 128k / 160k / 196k / 256k / 1m)
+qwen4 kv turbo4/turbo3             # Change KV cache quantization anytime
 qwen4 llmtuning [status|on|off]    # Toggle 3-stage LLMTuning SSD weight paging
-qwen4 profile max16                # 196K–256K context with turbo4/turbo3 KV on 16 GB machines
 qwen4 engine default               # Switch back to stock llama-server anytime
 ```
 

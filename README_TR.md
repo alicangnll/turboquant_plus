@@ -211,7 +211,7 @@ Demo betikleri ve güncel **`llama.cpp` `b13494`** tabanı aşağıdaki modeller
 | **Muse-Glimmer-1.5-30B** | 39 SWA (2048) + 13 global (2 KV head) | 1M (`1.048.576`) | ~3,0 GiB | En düşük KV maliyeti (16 GB'ta 512K kâğıt üzerinde sığar), yoğun 30B decode hızı |
 | **Gemma 4 26B-A4B** | SWA (1024) + global K=V (`head_dim=512`) | **256K** (`262.144`) | Yok (256K sınırı) | Doğal eğitim sınırı 256K |
 
-> **1M bağlam gerçeklik notu:** 24–32 GB bellekli makinelerde KV + ağırlık hesabı tutar; ancak temel M4'te tam 1M prefill saatler sürer (prompt önbelleği kritik olur), decode hızı tam önbellek tarama bant genişliğine düşer ve `turbo4/turbo3` ile %100 iğne doğruluğu şimdilik 11K tokenda canlı doğrulandı (256K–1M RULER/iğne testleri ayrıca yapılmalıdır).
+> **1M bağlam gerçeklik notu:** 24–32 GB bellekli makinelerde KV + ağırlık hesabı tutar ve `turbo4/turbo3` + Metal QSA `use_sparse` ile **128K'ya kadar %100 birebir iğne hatırlama canlı doğrulandı (`126.637` token @ `216,6 tok/s` prefill, `38,92 tok/s` decode, 16 GB M4)**. Ancak temel M4'te tam 1M prefill saatler sürer (prompt önbelleği kritik olur) ve 256K–1M RULER/iğne testleri ayrıca yapılmalıdır.
 
 ### Hazır Release Paketleri & `qwen4-mac` Entegrasyonu
 
@@ -220,13 +220,18 @@ Demo betikleri ve güncel **`llama.cpp` `b13494`** tabanı aşağıdaki modeller
 - `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
 - `turboquant-llama-windows-x64.zip`
 
-[`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac) içinde **TurboQuant+ artık varsayılan motordur** (`ENGINE=turboquant`); 16 GB RAM içi hız için `--no-turbo-async` varsayılan gelir, CPU/kısmi offload veya 70B+ modeller için `qwen4 llmtuning` anahtarı bulunur:
+[`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac) içinde **TurboQuant+ varsayılan motordur** (`ENGINE=turboquant`). **Homebrew** (macOS Apple Silicon / Linuxbrew) veya `install.sh` / `install.ps1` ile tek komutla kurulur:
 
 ```bash
-qwen4 engine turboquant            # Varsayılan: OS'e uygun release paketini indirir + 196K–256K context açar
-qwen4 engine turboquant --update   # En güncel hazır paketi yeniden indirir
+# Homebrew ile kurulum:
+brew install alicangnll/tap/qwen4
+
+# Kurulum ve günlük komutlar:
+qwen4 engine turboquant            # OS'e uygun release paketini indirir + 160K–256K context açar
+qwen4 upgrade                      # Hem qwen4 CLI'ı (brew) hem en son TurboQuant+ release'ini günceller
+qwen4 context 160k                 # Bağlam boyutunu kalıcı değiştirir (64k / 128k / 160k / 196k / 256k / 1m)
+qwen4 kv turbo4/turbo3             # KV önbellek kuantizasyonunu değiştirir
 qwen4 llmtuning [status|on|off]    # 3 aşamalı LLMTuning SSD ağırlık sayfalamasını açar/kapatır
-qwen4 profile max16                # 16 GB sistemlerde turbo4/turbo3 KV ile 196K–256K context
 qwen4 engine default               # Standart llama-server'a geri döner
 ```
 
