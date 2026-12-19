@@ -1,4 +1,5 @@
 #include "common.h"
+#include "dequantize.h"
 
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
@@ -693,6 +694,108 @@ template [[host_name("kernel_fwht_f16_1024")]] kernel kernel_fwht_f16_t kernel_f
 template [[host_name("kernel_fwht_f16_2048")]] kernel kernel_fwht_f16_t kernel_fwht_tg<2048, GGML_METAL_FWHT_TG_NT, half>;
 template [[host_name("kernel_fwht_f16_4096")]] kernel kernel_fwht_f16_t kernel_fwht_tg<4096, GGML_METAL_FWHT_TG_NT, half>;
 template [[host_name("kernel_fwht_f16_8192")]] kernel kernel_fwht_f16_t kernel_fwht_tg<8192, GGML_METAL_FWHT_TG_NT, half>;
+
+// ===== TurboQuant4 bulk dequant to fp16 (for prefill FA) =====
+// Dequants turbo4 blocks → half buffer. Dispatch before f16 FA during prefill.
+// Each thread processes one 128-element block.
+kernel void kernel_turbo4_dequant_f16(
+        device const block_turbo4_0 * src [[buffer(0)]],
+        device       half           * dst [[buffer(1)]],
+        constant     uint           & n_blocks [[buffer(2)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tiitg [[thread_index_in_threadgroup]],
+        uint ntg   [[threads_per_threadgroup]]) {
+    const uint blk_idx = tgpig * ntg + tiitg;
+    if (blk_idx >= n_blocks) return;
+
+    device const block_turbo4_0 & blk = src[blk_idx];
+    device half * out = dst + blk_idx * QK_TURBO4;
+    const float norm = float(blk.norm);
+
+    // 4-bit nibble unpack → centroid → scale by norm
+    float x[128];
+    for (int j = 0; j < QK_TURBO4; j += 2) {
+        const uint8_t qb = blk.qs[j / 2];
+        x[j    ] = turbo_centroids_4bit[(qb     ) & 0xF] * norm;
+        x[j + 1] = turbo_centroids_4bit[(qb >> 4) & 0xF] * norm;
+    }
+
+    // CRITICAL: Apply inverse rotation (WHT + sign flip) — DISABLED for Natural Space stability
+    // turbo_rotate_inverse(x, turbo_wht_signs1, turbo_wht_signs2);
+
+    // Write back to fp16
+    for (int j = 0; j < QK_TURBO4; j++) {
+        out[j] = half(x[j]);
+    }
+}
+
+// ===== TurboQuant Walsh-Hadamard Transform kernel =====
+// Matches ggml_compute_forward_turbo_wht_f32 (CPU): group_size 64 or 128, optional InnerQ scale,
+// and correct striding when head_dim has multiple groups per row (e.g. two 64-groups in 128-dim).
+
+kernel void kernel_turbo_wht(
+        constant ggml_metal_kargs_turbo_wht & args,
+        device const float * src [[buffer(1)]],
+        device       float * dst [[buffer(2)]],
+        device const float * scale_inv [[buffer(3)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tiitg [[thread_index_in_threadgroup]],
+        uint ntg   [[threads_per_threadgroup]]) {
+    const int32_t gs = args.group_size;
+    const int32_t hd = args.head_dim;
+    if (gs != 64 && gs != 128) { return; }
+    if (hd < gs || (hd % gs) != 0) { return; }
+
+    const int32_t gph = hd / gs;
+    const int64_t n_groups = args.n_elements / (int64_t) gs;
+    const int64_t group_idx = (int64_t) tgpig * (int64_t) ntg + (int64_t) tiitg;
+    if (group_idx >= n_groups) { return; }
+
+    const int64_t head_row   = group_idx / (int64_t) gph;
+    const int64_t grp_in_row = group_idx % (int64_t) gph;
+    const int64_t base       = head_row * (int64_t) hd + grp_in_row * (int64_t) gs;
+
+    thread float x[128];
+    for (int i = 0; i < gs; i++) {
+        x[i] = src[base + (int64_t) i];
+    }
+
+    const bool is_inverse = (args.direction == 1);
+    const bool use_scale  = (args.has_scale != 0);
+
+    if (use_scale && !is_inverse) {
+        for (int i = 0; i < gs; i++) {
+            x[i] *= scale_inv[i % gs];
+        }
+    }
+
+    constant float * s_first  = is_inverse ? turbo_wht_signs2 : turbo_wht_signs1;
+    constant float * s_second = is_inverse ? turbo_wht_signs1 : turbo_wht_signs2;
+
+    for (int i = 0; i < gs; i++) {
+        x[i] *= s_first[i];
+    }
+
+    for (int h = 1; h < gs; h *= 2) {
+        for (int i = 0; i < gs; i += h * 2) {
+            for (int j = i; j < i + h; j++) {
+                float a = x[j];
+                float b = x[j + h];
+                x[j]     = a + b;
+                x[j + h] = a - b;
+            }
+        }
+    }
+
+    const float inv_sqrt = 1.0f / sqrt((float) gs);
+    for (int i = 0; i < gs; i++) {
+        float val = x[i] * inv_sqrt * s_second[i];
+        if (use_scale && is_inverse) {
+            val *= scale_inv[i % gs];
+        }
+        dst[base + (int64_t) i] = val;
+    }
+}
 
 constant int FC_dsv4_hc_n_hc [[function_constant(FC_DSV4_HC + 0)]];
 

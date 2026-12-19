@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "turbo-quant.h"
 
 #define GGML_COMMON_DECL_METAL
 #define GGML_COMMON_IMPL_METAL

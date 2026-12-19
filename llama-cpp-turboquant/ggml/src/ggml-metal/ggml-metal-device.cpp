@@ -828,6 +828,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_m
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_turbo_wht(ggml_metal_library_t lib) {
+    const char * name = "kernel_turbo_wht";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        // No function constants needed — compile with empty cv
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        res = ggml_metal_library_compile_pipeline(lib, name, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nsg = 1;
+    res.smem = 0;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nxpsg, int r1ptg) {
     char base[256];
     char name[256];
@@ -2037,10 +2054,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     const int32_t dk = (int32_t) op->src[1]->ne[0];
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
-    const char * type = ggml_type_name(kv_type);
-
     // do bounds checks for the mask?
     const bool bc_mask = op->src[3] && (op->src[3]->ne[1] % 8 != 0);
+
+    char type[128];
+    if (op->src[1]->type != op->src[2]->type) {
+        // asymmetric K/V (turbo x turbo or q8_0 x turbo): encode both types in the name
+        snprintf(type, sizeof(type), "k%s_v%s", ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type));
+    } else {
+        snprintf(type, sizeof(type), "%s", ggml_type_name(kv_type));
+    }
 
     snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d",
             "flash_attn_ext",
@@ -2151,7 +2174,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     const int32_t dk = (int32_t) op->src[1]->ne[0];
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
-    const char * type = ggml_type_name(kv_type);
+    char type[128];
+    if (op->src[1]->type != op->src[2]->type) {
+        // asymmetric K/V (turbo x turbo or q8_0 x turbo): encode both types in the name
+        snprintf(type, sizeof(type), "k%s_v%s", ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type));
+    } else {
+        snprintf(type, sizeof(type), "%s", ggml_type_name(kv_type));
+    }
 
     char qne_suffix[16] = {0};
     if (!(nqpsg == 1 && ne == ggml_metal_tuning::fa_vec_baseline_ne(dk, dv))) {

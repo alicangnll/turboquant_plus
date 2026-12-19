@@ -58,7 +58,7 @@ endfunction()
 
 # Determines which FlashAttention kernel template instances to compile, returns them in OUT_SRCS.
 function(ggml_cuda_fattn_instances DIR OUT_SRCS)
-    set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 bf16 f16 f8_e4m3)
+    set(FA_TYPES q4_0 q4_1 q5_0 q5_1 q8_0 bf16 f16 f8_e4m3 turbo2_0 turbo3_0 turbo4_0)
 
     string(TOLOWER "${GGML_CUDA_FA_QUANTS}" FA_QUANTS)
     string(STRIP   "${FA_QUANTS}" FA_QUANTS)
@@ -113,6 +113,17 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         endforeach()
     endforeach()
 
+    # TurboQuant KV cache vec kernels are always compiled (small binary footprint)
+    foreach (COMBINATION IN ITEMS
+            turbo2_0-turbo2_0 turbo2_0-turbo3_0 turbo2_0-turbo4_0 turbo2_0-q8_0
+            turbo3_0-turbo3_0 turbo3_0-turbo2_0 turbo3_0-turbo4_0 turbo3_0-q8_0
+            turbo4_0-turbo4_0 turbo4_0-turbo2_0 turbo4_0-turbo3_0 turbo4_0-q8_0
+            q8_0-turbo2_0 q8_0-turbo3_0 q8_0-turbo4_0)
+        string(TOUPPER "GGML_CUDA_FA_${COMBINATION}" COMBINATION_DEF)
+        string(REPLACE "-" "_" COMBINATION_DEF "${COMBINATION_DEF}")
+        set_property(SOURCE "${DIR}/fattn.cu" APPEND PROPERTY COMPILE_DEFINITIONS ${COMBINATION_DEF}=1)
+    endforeach()
+
     message(STATUS "FlashAttention K-V type combinations: ${FA_COMBINATIONS}")
 
     set(SRCS "")
@@ -128,6 +139,19 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
 
         file(GLOB MMA_SRCS "${DIR}/template-instances/fattn-mma-f16-instance-${COMBINATION}-*.cu")
         list(APPEND SRCS ${MMA_SRCS})
+    endforeach()
+
+    # TurboQuant vec kernel instances are always compiled
+    foreach (COMBINATION IN ITEMS
+            turbo2_0-turbo2_0 turbo2_0-turbo3_0 turbo2_0-turbo4_0 turbo2_0-q8_0
+            turbo3_0-turbo3_0 turbo3_0-turbo2_0 turbo3_0-turbo4_0 turbo3_0-q8_0
+            turbo4_0-turbo4_0 turbo4_0-turbo2_0 turbo4_0-turbo3_0 turbo4_0-q8_0
+            q8_0-turbo2_0 q8_0-turbo3_0 q8_0-turbo4_0)
+        set(SRC "${DIR}/template-instances/fattn-vec-instance-${COMBINATION}.cu")
+        if (NOT EXISTS "${SRC}")
+            message(FATAL_ERROR "FlashAttention template instance \"${SRC}\" does not exist")
+        endif()
+        list(APPEND SRCS "${SRC}")
     endforeach()
 
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)

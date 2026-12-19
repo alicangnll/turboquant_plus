@@ -123,6 +123,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q5_1,         fa_q5_1)        \
     X(FA_Q8_0,         fa_q8_0)        \
     X(FA_TENSOR,       fa_tensor)      \
+    X(FA_TURBO,        fa_turbo)       \
+    X(FA_VEC_TURBO,    fa_vec_turbo)   \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
     X(FA_VEC_F16,      fa_vec_f16)     \
     X(FA_VEC_F32,      fa_vec_f32)     \
@@ -470,6 +472,51 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
 #if GGML_METAL_EMBED_LIBRARY
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
 #endif
+
+    // TurboQuant: auto-select dequant path based on hardware
+    // M1/M2/M3/M4 (no tensor API): 4-mag LUT (+38-45% decode at long ctx)
+    // M5+ (has tensor API): 8-entry full LUT (best decode speed)
+    {
+        const char * force_4mag = getenv("TURBO_FORCE_4MAG");
+        // Always compile with 4-mag support. The dispatch code selects
+        // 4-mag vs 8-LUT based on context depth at runtime.
+        // Pre-M5: always 4-mag (constant cache too slow)
+        // M5+: 4-mag for mid-context (8K-20K), 8-LUT otherwise
+        if (!ggml_metal_device_get_props(dev)->has_tensor || (force_4mag && force_4mag[0] == '1')) {
+            [prep setObject:@"1" forKey:@"TURBO_USE_4MAG"];
+            GGML_LOG_INFO("%s: turbo3 using 4-mag LUT%s\n", __func__,
+                force_4mag ? " (forced)" : " (pre-M5 hardware)");
+        }
+        // Sparse V: opt-in (TURBO_SPARSE_V=1). Default off — avoids bad outputs when
+        // combined with short context / aggressive memory modes; kernel uses relative
+        // threshold vs running softmax sum (see ggml-metal.metal).
+        const char * sparse_v_env = getenv("TURBO_SPARSE_V");
+        const bool sparse_v_enabled = sparse_v_env && sparse_v_env[0] == '1';
+        if (sparse_v_enabled) {
+            [prep setObject:@"1" forKey:@"TURBO_SPARSE_V"];
+
+            const char * sparse_v_thresh = getenv("TURBO_SPARSE_V_THRESHOLD");
+            if (sparse_v_thresh) {
+                [prep setObject:[NSString stringWithUTF8String:sparse_v_thresh] forKey:@"TURBO_SPARSE_V_THRESHOLD"];
+            } else {
+                [prep setObject:@"1e-6f" forKey:@"TURBO_SPARSE_V_THRESHOLD"];
+            }
+            GGML_LOG_INFO("%s: turbo sparse-V dequant enabled (relative threshold factor: %s)\n", __func__,
+                        sparse_v_thresh ? sparse_v_thresh : "1e-6f");
+        }
+        // TODO: context-adaptive dispatch — compile both 4-mag and 8-LUT
+        // FA kernel instantiations, select based on ne11 (KV cache size)
+        // at dispatch time in ggml_metal_op_flash_attn_ext()
+    }
+
+    // TurboQuant profiling: set TURBO_PROFILE_MODE env var (0-4)
+    {
+        const char * pm = getenv("TURBO_PROFILE_MODE");
+        if (pm && pm[0] >= '0' && pm[0] <= '4') {
+            [prep setObject:[NSString stringWithUTF8String:pm] forKey:@"TURBO_PROFILE_MODE"];
+            GGML_LOG_INFO("%s: TURBO_PROFILE_MODE=%s\n", __func__, pm);
+        }
+    }
 
 #if GGML_METAL_EMBED_LIBRARY
     GGML_LOG_INFO("%s: using embedded metal library\n", __func__);
@@ -1891,6 +1938,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                             return false;
                         }
                         break;
+                    // TurboQuant KV: the kv_rows gather path copies raw cache values, which
+                    // would bypass the TurboQuant dequantization - keep turbo on the dense path
+                    case GGML_TYPE_TURBO2_0:
+                    case GGML_TYPE_TURBO3_0:
+                    case GGML_TYPE_TURBO4_0:
+                        return false;
                     default:
                         return false;
                 }
@@ -1927,7 +1980,23 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 return false;
             }
             if (op->src[1]->type != op->src[2]->type) {
-                return false;
+                // Allow asymmetric K/V for supported mixed pairs:
+                // - turbo x turbo (any combination)
+                // - q8_0 x turbo (either direction)
+                const bool k_is_turbo = (op->src[1]->type == GGML_TYPE_TURBO2_0 ||
+                                         op->src[1]->type == GGML_TYPE_TURBO3_0 ||
+                                         op->src[1]->type == GGML_TYPE_TURBO4_0);
+                const bool v_is_turbo = (op->src[2]->type == GGML_TYPE_TURBO2_0 ||
+                                         op->src[2]->type == GGML_TYPE_TURBO3_0 ||
+                                         op->src[2]->type == GGML_TYPE_TURBO4_0);
+                const bool k_is_q8 = (op->src[1]->type == GGML_TYPE_Q8_0);
+                const bool v_is_q8 = (op->src[2]->type == GGML_TYPE_Q8_0);
+                const bool supported = (k_is_turbo && v_is_turbo) ||
+                                       (k_is_q8 && v_is_turbo) ||
+                                       (k_is_turbo && v_is_q8);
+                if (!supported) {
+                    return false;
+                }
             }
             switch (op->src[1]->type) {
                 case GGML_TYPE_F32:
@@ -1937,6 +2006,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
+                case GGML_TYPE_TURBO2_0:
+                case GGML_TYPE_TURBO3_0:
+                case GGML_TYPE_TURBO4_0:
                     break;
                 case GGML_TYPE_F8_E4M3:
                     if (op->src[1]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0) {
@@ -1950,6 +2022,16 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     break;
                 default:
                     return false;
+            }
+            if (op->src[1]->type != op->src[2]->type) {
+                switch (op->src[2]->type) {
+                    case GGML_TYPE_TURBO2_0:
+                    case GGML_TYPE_TURBO3_0:
+                    case GGML_TYPE_TURBO4_0:
+                        break;
+                    default:
+                        return false;
+                }
             }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
         case GGML_OP_LIGHTNING_INDEXER:
@@ -2033,6 +2115,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return true;
         case GGML_OP_GATED_DELTA_NET:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && op->src[2]->ne[0] % 32 == 0;
+        case GGML_OP_TURBO_WHT:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 128 == 0;
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:
@@ -2104,6 +2188,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_TQ2_0:
+                    case GGML_TYPE_TURBO2_0:
+                    case GGML_TYPE_TURBO3_0:
+                    case GGML_TYPE_TURBO4_0:
                         return true;
                     default:
                         return false;

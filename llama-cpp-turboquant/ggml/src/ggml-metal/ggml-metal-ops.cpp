@@ -381,6 +381,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_gated_delta_net(ctx, idx);
             } break;
+        case GGML_OP_TURBO_WHT:
+            {
+                n_fuse = ggml_metal_op_turbo_wht(ctx, idx);
+            } break;
         case GGML_OP_SOLVE_TRI:
             {
                 n_fuse = ggml_metal_op_solve_tri(ctx, idx);
@@ -2206,6 +2210,60 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
+int ggml_metal_op_turbo_wht(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    int direction;
+    int group_size;
+    memcpy(&direction, op->op_params, sizeof(int));
+    memcpy(&group_size, op->op_params + sizeof(int), sizeof(int));
+
+    const int64_t n_elements = ggml_nelements(op->src[0]);
+    const int32_t head_dim   = (int32_t) op->src[0]->ne[0];
+
+    GGML_ASSERT(group_size == 64 || group_size == 128);
+    GGML_ASSERT(head_dim % group_size == 0);
+    GGML_ASSERT(n_elements % head_dim == 0);
+
+    const int64_t n_groups = n_elements / group_size;
+
+    auto pipeline = ggml_metal_library_get_pipeline_turbo_wht(lib);
+
+    const ggml_tensor * scale = op->src[1];
+    const int has_scale = (scale != nullptr && ggml_nelements(scale) > 0) ? 1 : 0;
+
+    ggml_metal_kargs_turbo_wht args = {
+        /*.n_elements =*/ n_elements,
+        /*.direction  =*/ direction,
+        /*.group_size =*/ group_size,
+        /*.head_dim   =*/ head_dim,
+        /*.has_scale  =*/ has_scale,
+    };
+
+    int ida = 0;
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++);
+    // Buffer 3 must always be bound; ignored in shader when has_scale == 0.
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(has_scale ? scale : op->src[0]), ida++);
+
+    // For single-token generation, n_groups is often very small (e.g., 8 for LLaMA-3.1 8B).
+    // Launching 256 threads for 8 groups wastes GPU occupancy and increases scheduler latency.
+    // Clamp to a power-of-two >= SIMD width (32) for correct execution, but scale to workload.
+    int threads_per_tg = 32; // minimum SIMD width for Metal
+    while (threads_per_tg < (int) n_groups && threads_per_tg < 256) {
+        threads_per_tg *= 2;
+    }
+    const int n_threadgroups = (int) ((n_groups + threads_per_tg - 1) / threads_per_tg);
+    ggml_metal_encoder_dispatch_threadgroups(enc, n_threadgroups, 1, 1, threads_per_tg, 1, 1);
+
+    return 1;
+}
+
 int ggml_metal_op_solve_tri(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3324,6 +3382,27 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
+    // Allow TURBO_FORCE_NONVEC=1 to override completely (for debugging)
+    const char * force_nonvec = getenv("TURBO_FORCE_NONVEC");
+    if (force_nonvec && force_nonvec[0] == '1') {
+        return false;
+    }
+
+    const ggml_type ktype = op->src[1]->type;
+    const ggml_type vtype = op->src[2]->type;
+
+    const bool k_is_turbo = (ktype == GGML_TYPE_TURBO2_0 || ktype == GGML_TYPE_TURBO3_0 || ktype == GGML_TYPE_TURBO4_0);
+    const bool v_is_turbo = (vtype == GGML_TYPE_TURBO2_0 || vtype == GGML_TYPE_TURBO3_0 || vtype == GGML_TYPE_TURBO4_0);
+
+    // For turbo types: only use the vec kernel when:
+    //   - Both K and V are turbo (mixed tuples like turbo4+turbo3 have dedicated vec kernels)
+    //   - batch size is small (ne01 < 20, which is always true for generation)
+    //   - head size is 32-aligned
+    // Non-vec path is forced when V is turbo but K is not (no vec kernel for that combo).
+    if (v_is_turbo && !k_is_turbo) {
+        return false;  // no vec kernel for non-turbo K + turbo V
+    }
+
     // use vec kernel if the batch size is small and if the head size is supported
     return (ne01 < 20) && (ne00 % 32 == 0);
 }
@@ -3461,6 +3540,12 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
     const ggml_type type = op->src[1]->type;
 
     if (!ggml_is_quantized(type)) {
+        return type;
+    }
+
+    // TurboQuant KV uses its dedicated FA kernels (both vec and non-vec) directly on the
+    // quantized cache; never route it through the generic F16 dequant pass.
+    if (type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0) {
         return type;
     }
 
@@ -3740,7 +3825,22 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(ne00 % 4 == 0);
 
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
-    GGML_ASSERT(op->src[1]->type == op->src[2]->type);
+
+    // Allow asymmetric K/V quantization for supported mixed pairs
+    {
+        const ggml_type type_k = op->src[1]->type;
+        const ggml_type type_v = op->src[2]->type;
+        if (type_k != type_v) {
+            const bool k_is_turbo = (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0);
+            const bool v_is_turbo = (type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0);
+            const bool k_is_q8 = (type_k == GGML_TYPE_Q8_0);
+            const bool v_is_q8 = (type_v == GGML_TYPE_Q8_0);
+            const bool supported = (k_is_turbo && v_is_turbo) ||
+                                   (k_is_q8 && v_is_turbo) ||
+                                   (k_is_turbo && v_is_q8);
+            GGML_ASSERT(supported && "asymmetric K/V types only supported for turbo and q8_0 mixed pairs");
+        }
+    }
 
     //GGML_ASSERT(ggml_are_same_shape (src1, src2));
     GGML_ASSERT(ne11 == ne21);
