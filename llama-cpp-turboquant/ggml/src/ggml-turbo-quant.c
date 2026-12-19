@@ -11,6 +11,10 @@
 #include "ggml-impl.h"
 
 #include <math.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846 // MSVC math.h needs _USE_MATH_DEFINES for this
+#endif
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h>

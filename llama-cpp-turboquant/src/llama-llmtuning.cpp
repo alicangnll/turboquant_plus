@@ -6,14 +6,23 @@
 #include "llama-impl.h"
 #include "ggml-cpu.h"
 #include "../ggml/src/ggml-quants.h"
-#include <dirent.h>
+#include <cstring>
+#include <cctype>
+#include <filesystem>
 
+#if !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <cstring>
+#else
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #ifdef __APPLE__
 #  include <sys/sysctl.h>
@@ -56,12 +65,16 @@ static int llama_madv_unload_flag() {
 }
 
 static void llama_madvise_region(void * base, size_t size, int advice) {
+#if defined(_WIN32)
+    (void)base; (void)size; (void)advice; // no madvise equivalent; pages are managed by the OS
+#else
     if (!base || size == 0) return;
     const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
     void  * addr   = (void *)((uintptr_t)base & ~(page_size - 1));
     size_t  length = size + ((uintptr_t)base & (page_size - 1));
     length = (length + page_size - 1) & ~(page_size - 1);
     madvise(addr, length, advice);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +94,12 @@ int64_t llama_get_free_ram_mb() {
     struct sysinfo si;
     if (sysinfo(&si) == 0) {
         return (int64_t)(si.freeram + si.bufferram) * si.mem_unit / (1024 * 1024);
+    }
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return (int64_t)(st.ullAvailPhys / (1024 * 1024));
     }
 #endif
     return 8192; // conservative fallback
@@ -108,6 +127,11 @@ static void llama_prefetch_tensor(struct ggml_tensor * t) {
     if (!t || !t->data) return;
     if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) return;
 
+#if defined(_WIN32)
+    // PrefetchVirtualMemory requires page-aligned addresses; the OS handles
+    // read-ahead on its own without it, so a simple touch is sufficient here.
+    (void)*(const volatile char *)t->data;
+#else
     const size_t size     = ggml_nbytes(t);
     const size_t page_sz  = (size_t)sysconf(_SC_PAGESIZE);
     void * addr = (void *)((uintptr_t)t->data & ~(page_sz - 1));
@@ -127,6 +151,7 @@ static void llama_prefetch_tensor(struct ggml_tensor * t) {
     // failing that, the madvise hint above is sufficient.
     (void)addr; // suppress unused-variable warning in this path
 #endif
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +168,12 @@ static int64_t llama_get_device_memory_budget() {
     struct sysinfo si;
     if (sysinfo(&si) == 0) {
         return (int64_t)si.totalram * si.mem_unit * 75 / 100 / (1024 * 1024);
+    }
+#elif defined(_WIN32)
+    ULONGLONG total_kb = 0;
+    GetPhysicallyInstalledSystemMemory(&total_kb);
+    if (total_kb > 0) {
+        return (int64_t)(total_kb / 1024) * 75 / 100 / (1024 * 1024);
     }
 #endif
     return 16384;
@@ -512,20 +543,16 @@ llama_tuning_session::llama_tuning_session(const struct llama_context & ctx) : c
     }
     std::string current_tqr_filename = current_tqr_name + ".tqr";
 
-    DIR * dir = opendir(".");
-    if (dir) {
-        struct dirent * entry;
-        while ((entry = readdir(dir)) != NULL) {
-            std::string fname = entry->d_name;
-            if (fname.size() > 4 && fname.substr(fname.size() - 4) == ".tqr") {
-                // If it's a TQR file but not for THIS model, delete it
-                if (fname != current_tqr_filename) {
-                    LLAMA_LOG_INFO("%s: [TURBO] Cleaning up stale TQR: %s\n", __func__, fname.c_str());
-                    unlink(fname.c_str());
-                }
+    std::error_code fs_ec;
+    for (const auto & entry : std::filesystem::directory_iterator(".", fs_ec)) {
+        const std::string fname = entry.path().filename().string();
+        if (fname.size() > 4 && fname.substr(fname.size() - 4) == ".tqr") {
+            // If it's a TQR file but not for THIS model, delete it
+            if (fname != current_tqr_filename) {
+                LLAMA_LOG_INFO("%s: [TURBO] Cleaning up stale TQR: %s\n", __func__, fname.c_str());
+                std::filesystem::remove(entry.path(), fs_ec);
             }
         }
-        closedir(dir);
     }
 
     if (ggml_cpu_repack_is_hijacked()) {
@@ -533,7 +560,7 @@ llama_tuning_session::llama_tuning_session(const struct llama_context & ctx) : c
     } else {
         // [TURBO 2.1] Auto-Zero Spike Initialization
         // If a TQR file exists, hot-swap it immediately before any weights are 'touched'
-        if (access(current_tqr_filename.c_str(), F_OK) == 0) {
+        if (std::filesystem::exists(current_tqr_filename)) {
             LLAMA_LOG_INFO("%s: [TURBO] TQR cache found. Performing Zero-Spike weight hot-swap...\n", __func__);
             if (llama_model_repack_load(const_cast<struct llama_model *>(&ctx.get_model()), current_tqr_filename.c_str())) {
                 LLAMA_LOG_INFO("%s: [TURBO] Weights successfully mapped from SSD. Zero RAM allocation achieved.\n", __func__);
