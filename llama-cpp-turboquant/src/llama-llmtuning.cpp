@@ -57,7 +57,9 @@ static const char * LLMTUNING_ASCII_LOGO = R"(
 //                          stays low, avoiding a full page-fault on next access)
 // ---------------------------------------------------------------------------
 static int llama_madv_unload_flag() {
-#if defined(__linux__) && defined(MADV_FREE)
+#if defined(_WIN32)
+    return 0;
+#elif defined(__linux__) && defined(MADV_FREE)
     return MADV_FREE;
 #else
     return MADV_DONTNEED;

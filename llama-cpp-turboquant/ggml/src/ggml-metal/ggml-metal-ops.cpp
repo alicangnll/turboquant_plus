@@ -3514,6 +3514,25 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
             break;
+        case GGML_TYPE_TURBO2_0:
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO4_0: {
+            // fa_vec_turbo.metal instantiates dk >= 128 for turbo K with turbo or Q8_0 V
+            const ggml_type vtype = op->src[2]->type;
+            const bool v_ok = (vtype == GGML_TYPE_TURBO2_0 || vtype == GGML_TYPE_TURBO3_0 ||
+                               vtype == GGML_TYPE_TURBO4_0 || vtype == GGML_TYPE_Q8_0);
+            const bool turbo_dk_dv_ok = (dk == 128 && dv == 128) ||
+                                        (dk == 192 && dv == 128) ||
+                                        (dk == 192 && dv == 192) ||
+                                        (dk == 256 && dv == 256) ||
+                                        (dk == 320 && dv == 256) ||
+                                        (dk == 512 && dv == 512) ||
+                                        (dk == 576 && dv == 512);
+            if (!v_ok || !turbo_dk_dv_ok) {
+                return 0;
+            }
+            break;
+        }
         default:
             return 0;
     }
@@ -3732,7 +3751,9 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    if (!ggml_is_quantized(op->src[1]->type)) {
+    const ggml_type ktype = op->src[1]->type;
+    if (!ggml_is_quantized(ktype) ||
+        ktype == GGML_TYPE_TURBO2_0 || ktype == GGML_TYPE_TURBO3_0 || ktype == GGML_TYPE_TURBO4_0) {
         return 0;
     }
 
