@@ -884,6 +884,81 @@ struct block_iq4_nl_packed16
 #define A_TYPE_PACKED16 block_iq4_nl_packed16
 #endif
 
+// TurboQuant+ KV cache: values = centroid * norm, group size 128
+// bit-exact layout with ggml-common.h (Metal/CUDA share the same block format)
+#define QUANT_K_TURBO3_0 128
+#define QUANT_R_TURBO3_0 1
+
+struct block_turbo3_0
+{
+    float16_t d;                        // corrected L2 norm
+    uint8_t qs[QUANT_K_TURBO3_0/4];     // 2-bit indices, 4 per byte
+    uint8_t signs[QUANT_K_TURBO3_0/8];  // sign bit of the 3-bit index, 8 per byte
+};
+
+struct block_turbo3_0_packed16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_TURBO3_0/4/2];
+    uint16_t signs[QUANT_K_TURBO3_0/8/2];
+};
+
+#if defined(DATA_A_TURBO3_0)
+#define QUANT_K QUANT_K_TURBO3_0
+#define QUANT_R QUANT_R_TURBO3_0
+#define QUANT_AUXF 1
+#define A_TYPE block_turbo3_0
+#define A_TYPE_PACKED16 block_turbo3_0_packed16
+#endif
+
+#define QUANT_K_TURBO4_0 128
+#define QUANT_R_TURBO4_0 1
+
+struct block_turbo4_0
+{
+    float16_t d;                        // corrected L2 norm
+    float16_t rnorm;                    // reserved, unused in 4-bit mode
+    uint8_t qs[QUANT_K_TURBO4_0/2];     // 4-bit indices, nibble packed
+};
+
+struct block_turbo4_0_packed16
+{
+    float16_t d;
+    float16_t rnorm;
+    uint16_t qs[QUANT_K_TURBO4_0/2/2];
+};
+
+#if defined(DATA_A_TURBO4_0)
+#define QUANT_K QUANT_K_TURBO4_0
+#define QUANT_R QUANT_R_TURBO4_0
+#define QUANT_AUXF 1
+#define A_TYPE block_turbo4_0
+#define A_TYPE_PACKED16 block_turbo4_0_packed16
+#endif
+
+#define QUANT_K_TURBO2_0 128
+#define QUANT_R_TURBO2_0 1
+
+struct block_turbo2_0
+{
+    float16_t d;                        // corrected L2 norm
+    uint8_t qs[QUANT_K_TURBO2_0/4];     // 2-bit indices, 4 per byte
+};
+
+struct block_turbo2_0_packed16
+{
+    float16_t d;
+    uint16_t qs[QUANT_K_TURBO2_0/4/2];
+};
+
+#if defined(DATA_A_TURBO2_0)
+#define QUANT_K QUANT_K_TURBO2_0
+#define QUANT_R QUANT_R_TURBO2_0
+#define QUANT_AUXF 1
+#define A_TYPE block_turbo2_0
+#define A_TYPE_PACKED16 block_turbo2_0_packed16
+#endif
+
 #define QUANT_K_MXFP4 32
 #define QUANT_R_MXFP4 2
 

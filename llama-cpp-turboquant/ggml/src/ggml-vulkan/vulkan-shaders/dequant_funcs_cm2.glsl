@@ -312,6 +312,102 @@ f16vec4 dequantFuncTQ2_0_v(const in decodeBufTQ2_0 bl, const in uint blockCoords
     return bl.block.d * (f16vec4(q) - f16vec4(1.0));
 }
 
+// TurboQuant+ KV cache types. Block layouts are bit-exact with ggml-common.h.
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO3_0 {
+   readonly block_turbo3_0_packed16 block;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO4_0 {
+   readonly block_turbo4_0_packed16 block;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO2_0 {
+   readonly block_turbo2_0_packed16 block;
+};
+
+const float turbo_cm2_centroids_3bit[8] = {
+    -0.190685f, -0.117832f, -0.065717f, -0.021460f,
+     0.021460f,  0.065717f,  0.117832f,  0.190685f
+};
+const float turbo_cm2_centroids_4bit[16] = {
+    -0.173926f, -0.117195f, -0.089527f, -0.068756f,
+    -0.051262f, -0.035597f, -0.020989f, -0.006938f,
+     0.006938f,  0.020989f,  0.035597f,  0.051262f,
+     0.068756f,  0.089527f,  0.117195f,  0.173926f
+};
+const float turbo_cm2_centroids_2bit[4] = { -0.133462f, -0.039994f, 0.039994f, 0.133462f };
+
+float16_t dequantFuncTURBO3_0(const in decodeBufTURBO3_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float16_t d = bl.block.d;
+    const uint idx = coordInBlock[1];
+    // packed16 views: two bytes per uint16
+    const uint16_t q16 = bl.block.qs[idx/8];
+    const uint q = uint((idx % 8) < 4 ? (q16 & 0xFFu) : (q16 >> 8)) >> ((idx % 4) * 2);
+    const uint16_t s16 = bl.block.signs[idx/16];
+    const uint s = uint((idx % 16) < 8 ? (s16 & 0xFFu) : (s16 >> 8)) >> (idx % 8);
+    return float16_t(turbo_cm2_centroids_3bit[(q & 0x3) | ((s & 0x1) << 2)]) * d;
+}
+
+f16vec4 dequantFuncTURBO3_0_v(const in decodeBufTURBO3_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float16_t d = bl.block.d;
+    const uint idx = coordInBlock[1];
+    // idx is a multiple of 4 (FA_GATHER_BS=4) in the vector decode path
+    const uint16_t q16 = bl.block.qs[idx/8];
+    const uint qs_b = uint((idx % 8) < 4 ? (q16 & 0xFFu) : (q16 >> 8));
+    const uint16_t s16 = bl.block.signs[idx/16];
+    const uint sg_b = uint((idx % 16) < 8 ? (s16 & 0xFFu) : (s16 >> 8));
+    const uint sshift = idx % 8;
+    return d * f16vec4(
+        turbo_cm2_centroids_3bit[((qs_b >> 0) & 0x3) | (((sg_b >> (sshift+0)) & 0x1) << 2)],
+        turbo_cm2_centroids_3bit[((qs_b >> 2) & 0x3) | (((sg_b >> (sshift+1)) & 0x1) << 2)],
+        turbo_cm2_centroids_3bit[((qs_b >> 4) & 0x3) | (((sg_b >> (sshift+2)) & 0x1) << 2)],
+        turbo_cm2_centroids_3bit[((qs_b >> 6) & 0x3) | (((sg_b >> (sshift+3)) & 0x1) << 2)]);
+}
+
+float16_t dequantFuncTURBO4_0(const in decodeBufTURBO4_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float16_t d = bl.block.d;
+    const uint idx = coordInBlock[1];
+    const uint q = uint(bl.block.qs[idx/4]) >> ((idx % 4) * 4);
+    return float16_t(turbo_cm2_centroids_4bit[q & 0xF]) * d;
+}
+
+f16vec4 dequantFuncTURBO4_0_v(const in decodeBufTURBO4_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float16_t d = bl.block.d;
+    const uint idx = coordInBlock[1];
+    const uint q = uint(bl.block.qs[idx/4]);
+    return d * f16vec4(
+        turbo_cm2_centroids_4bit[(q >> 0) & 0xF],
+        turbo_cm2_centroids_4bit[(q >> 4) & 0xF],
+        turbo_cm2_centroids_4bit[(q >> 8) & 0xF],
+        turbo_cm2_centroids_4bit[(q >> 12) & 0xF]);
+}
+
+float16_t dequantFuncTURBO2_0(const in decodeBufTURBO2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float16_t d = bl.block.d;
+    const uint idx = coordInBlock[1];
+    const uint16_t q16 = bl.block.qs[idx/8];
+    const uint q = uint((idx % 8) < 4 ? (q16 & 0xFFu) : (q16 >> 8)) >> ((idx % 4) * 2);
+    return float16_t(turbo_cm2_centroids_2bit[q & 0x3]) * d;
+}
+
+f16vec4 dequantFuncTURBO2_0_v(const in decodeBufTURBO2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float16_t d = bl.block.d;
+    const uint idx = coordInBlock[1];
+    const uint16_t q16 = bl.block.qs[idx/8];
+    const uint qs_b = uint((idx % 8) < 4 ? (q16 & 0xFFu) : (q16 >> 8));
+    return d * f16vec4(
+        turbo_cm2_centroids_2bit[(qs_b >> 0) & 0x3],
+        turbo_cm2_centroids_2bit[(qs_b >> 2) & 0x3],
+        turbo_cm2_centroids_2bit[(qs_b >> 4) & 0x3],
+        turbo_cm2_centroids_2bit[(qs_b >> 6) & 0x3]);
+}
+
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufQ2_K {
    readonly block_q2_K block;
 };
@@ -1504,6 +1600,15 @@ float16_t dequantFuncF8_E4M3(const in decodeBufF8_E4M3 bl, const in uint blockCo
 #elif defined(DATA_A_NVFP4)
 #define dequantFuncA dequantFuncNVFP4
 #define dequantFuncA_v dequantFuncNVFP4_v
+#elif defined(DATA_A_TURBO3_0)
+#define dequantFuncA dequantFuncTURBO3_0
+#define dequantFuncA_v dequantFuncTURBO3_0_v
+#elif defined(DATA_A_TURBO4_0)
+#define dequantFuncA dequantFuncTURBO4_0
+#define dequantFuncA_v dequantFuncTURBO4_0_v
+#elif defined(DATA_A_TURBO2_0)
+#define dequantFuncA dequantFuncTURBO2_0
+#define dequantFuncA_v dequantFuncTURBO2_0_v
 #elif defined(DATA_A_F32)
 #define dequantFuncA dequantFuncF32
 #elif defined(DATA_A_F8_E4M3)

@@ -240,6 +240,14 @@ struct vk_op_fwht_push_constants {
     float scale;
 };
 
+struct vk_op_turbo_wht_push_constants {
+    uint32_t ne;
+    uint32_t head_dim;
+    uint32_t direction;
+    uint32_t scale_valid;
+    float inv_sqrt;
+};
+
 struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_tokens;
 

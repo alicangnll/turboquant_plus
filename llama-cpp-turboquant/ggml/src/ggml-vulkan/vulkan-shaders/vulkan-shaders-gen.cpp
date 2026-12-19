@@ -513,7 +513,7 @@ void process_shaders() {
         // A single shader reuses the dequantize4()/get_dm() callbacks from
         // dequant_funcs.glsl; the transpose indexing lives only there.
         if (tname == "q8_0" || tname == "q4_0" || tname == "q5_1" || tname == "q5_0" ||
-            tname == "q4_1" || tname == "iq4_nl") {
+            tname == "q4_1" || tname == "iq4_nl" || tname == "turbo3_0" || tname == "turbo2_0" || tname == "turbo4_0") {
             string_to_spv("dequant_" + tname + "_transpose", "dequant_transpose.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
         }
 
@@ -528,6 +528,16 @@ void process_shaders() {
     }
 
     string_to_spv("get_rows_i32", "get_rows.comp", {{"TEMP_TYPE", "uint"}, {"A_TYPE", "uint"}, {"B_TYPE", "int"}, {"D_TYPE", "uint"}});
+
+    // TurboQuant+ KV cache types: dequant/get_rows pipelines (mul_mat variants are
+    // not needed, KV caches are read by the flash attention shaders)
+    for (std::string tname : {"turbo3_0", "turbo2_0", "turbo4_0"}) {
+        const std::map<std::string, std::string> turbo_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"DATA_A_" + to_uppercase(tname), "1"}};
+        string_to_spv("get_rows_" + tname, "get_rows_quant.comp", merge_maps(turbo_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}));
+        string_to_spv("get_rows_" + tname + "_f32", "get_rows_quant.comp", merge_maps(turbo_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
+        // fused dequant+transpose for the FA quant-KV prepass
+        string_to_spv("dequant_" + tname + "_transpose", "dequant_transpose.comp", merge_maps(turbo_dict, {}));
+    }
 
     string_to_spv("mul_mat_vec_p021_f16_f32_subgroup_add", "mul_mat_vec_p021.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
     string_to_spv("mul_mat_vec_p021_f16_f32",              "mul_mat_vec_p021.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
@@ -599,6 +609,14 @@ void process_shaders() {
         for (std::string dst : {"f32", "f16", "bf16", "q1_0", "q2_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {
             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i32", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uint"}, {"B_SIZE", "32"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i64", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uvec2"}, {"B_SIZE", "64"}, {"S_TYPE", src.second}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
+        }
+        // TurboQuant+ types need a 128-element-group WHT rotation before quantization;
+        // only the f32 source is implemented (KV caches always feed f32 here)
+        if (src.first == std::string("f32")) {
+            for (std::string dst : {"turbo3_0", "turbo2_0", "turbo4_0"}) {
+                string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i32", "set_rows_turbo.comp", {{"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uint"}, {"B_SIZE", "32"}});
+                string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i64", "set_rows_turbo.comp", {{"DATA_A_" + to_uppercase(dst), "1"}, {"B_TYPE", "uvec2"}, {"B_SIZE", "64"}});
+            }
         }
     }
 
@@ -789,6 +807,7 @@ void process_shaders() {
     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
     string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});
     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
+    string_to_spv("turbo_wht_f32", "turbo_wht.comp", {});
     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});

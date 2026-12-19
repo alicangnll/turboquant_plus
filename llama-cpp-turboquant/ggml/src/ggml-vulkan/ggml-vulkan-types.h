@@ -1053,6 +1053,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+    vk_pipeline pipeline_turbo_wht_f32;
+    vk_pipeline pipeline_set_rows_turbo_i32[2][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_set_rows_turbo_i64[2][GGML_TYPE_COUNT];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;

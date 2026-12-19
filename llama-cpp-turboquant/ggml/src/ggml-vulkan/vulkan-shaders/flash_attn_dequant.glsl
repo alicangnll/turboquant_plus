@@ -29,6 +29,12 @@ layout (binding = 1) readonly buffer K_PACKED_Q8_0 { block_q8_0_packed16 data[];
 layout (binding = 2) readonly buffer V_PACKED_Q8_0 { block_q8_0_packed16 data[]; } v_packed_q8_0;
 layout (binding = 1) readonly buffer K_PACKED_IQ4_NL { block_iq4_nl_packed16 data[]; } k_packed_iq4_nl;
 layout (binding = 2) readonly buffer V_PACKED_IQ4_NL { block_iq4_nl_packed16 data[]; } v_packed_iq4_nl;
+layout (binding = 1) readonly buffer K_PACKED_TURBO3_0 { block_turbo3_0_packed16 data[]; } k_packed_turbo3_0;
+layout (binding = 2) readonly buffer V_PACKED_TURBO3_0 { block_turbo3_0_packed16 data[]; } v_packed_turbo3_0;
+layout (binding = 1) readonly buffer K_PACKED_TURBO4_0 { block_turbo4_0_packed16 data[]; } k_packed_turbo4_0;
+layout (binding = 2) readonly buffer V_PACKED_TURBO4_0 { block_turbo4_0_packed16 data[]; } v_packed_turbo4_0;
+layout (binding = 1) readonly buffer K_PACKED_TURBO2_0 { block_turbo2_0_packed16 data[]; } k_packed_turbo2_0;
+layout (binding = 2) readonly buffer V_PACKED_TURBO2_0 { block_turbo2_0_packed16 data[]; } v_packed_turbo2_0;
 
 layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
 layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
@@ -40,6 +46,19 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
 
 // Per-quant decode bodies are expanded once for the K view set and once for
 // the V view set. The macros take the buffer name as a parameter.
+
+// TurboQuant+ Lloyd-Max centroids for N(0, 1/sqrt(128)), matching Metal/CUDA
+const float turbo_centroids_3bit[8] = {
+    -0.190685f, -0.117832f, -0.065717f, -0.021460f,
+     0.021460f,  0.065717f,  0.117832f,  0.190685f
+};
+const float turbo_centroids_4bit[16] = {
+    -0.173926f, -0.117195f, -0.089527f, -0.068756f,
+    -0.051262f, -0.035597f, -0.020989f, -0.006938f,
+     0.006938f,  0.020989f,  0.035597f,  0.051262f,
+     0.068756f,  0.089527f,  0.117195f,  0.173926f
+};
+const float turbo_centroids_2bit[4] = { -0.133462f, -0.039994f, 0.039994f, 0.133462f };
 #define FA_DEQUANT4_F32(BUF) \
     return FLOAT_TYPEV4(BUF.data[a_offset + ib]);
 
@@ -118,6 +137,47 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
 #define FA_DEQUANT4_BF16(BUF) \
     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
 
+// TurboQuant+ KV cache types. iqs is always a multiple of 4 in the FA callers,
+// so all four elements of one call share one qs byte and one signs byte.
+// The packed16 views store two bytes per uint16, so element group iqs..iqs+3
+// lives in packed16 word (iqs/8) with the low byte for iqs%8==0 and the high
+// byte for iqs%8==4. The block norm (d) is applied inline, like the other
+// FA_DEQUANT4 macros.
+#define FA_DEQUANT4_TURBO3_0(BUF) {                                                                   \
+    const uint16_t q16 = BUF.data[a_offset + ib].qs[iqs/8];                                           \
+    const uint qs_b = uint((iqs % 8) == 4 ? (uint16_t(q16) >> 8) : (uint16_t(q16) & 0xFFu));          \
+    const uint16_t s16 = BUF.data[a_offset + ib].signs[iqs/16];                                       \
+    const uint sg_b = uint((iqs % 16) < 8 ? (uint16_t(s16) & 0xFFu) : (uint16_t(s16) >> 8));          \
+    const uint sshift = iqs % 8;                                                                      \
+    const FLOAT_TYPE d = FLOAT_TYPE(BUF.data[a_offset + ib].d);                                       \
+    return d * FLOAT_TYPEV4(                                                                          \
+        turbo_centroids_3bit[((qs_b >> 0) & 0x3) | (((sg_b >> (sshift+0)) & 0x1) << 2)],              \
+        turbo_centroids_3bit[((qs_b >> 2) & 0x3) | (((sg_b >> (sshift+1)) & 0x1) << 2)],              \
+        turbo_centroids_3bit[((qs_b >> 4) & 0x3) | (((sg_b >> (sshift+2)) & 0x1) << 2)],              \
+        turbo_centroids_3bit[((qs_b >> 6) & 0x3) | (((sg_b >> (sshift+3)) & 0x1) << 2)]);             \
+}
+
+#define FA_DEQUANT4_TURBO4_0(BUF) {                                                                   \
+    const uint16_t q16 = BUF.data[a_offset + ib].qs[iqs/4];                                           \
+    const FLOAT_TYPE d = FLOAT_TYPE(BUF.data[a_offset + ib].d);                                       \
+    return d * FLOAT_TYPEV4(                                                                          \
+        turbo_centroids_4bit[(q16 >> 0) & 0xF],                                                       \
+        turbo_centroids_4bit[(q16 >> 4) & 0xF],                                                       \
+        turbo_centroids_4bit[(q16 >> 8) & 0xF],                                                       \
+        turbo_centroids_4bit[(q16 >> 12) & 0xF]);                                                     \
+}
+
+#define FA_DEQUANT4_TURBO2_0(BUF) {                                                                   \
+    const uint16_t q16 = BUF.data[a_offset + ib].qs[iqs/8];                                           \
+    const uint qs_b = uint((iqs % 8) == 4 ? (uint16_t(q16) >> 8) : (uint16_t(q16) & 0xFFu));          \
+    const FLOAT_TYPE d = FLOAT_TYPE(BUF.data[a_offset + ib].d);                                       \
+    return d * FLOAT_TYPEV4(                                                                          \
+        turbo_centroids_2bit[(qs_b >> 0) & 0x3],                                                      \
+        turbo_centroids_2bit[(qs_b >> 2) & 0x3],                                                      \
+        turbo_centroids_2bit[(qs_b >> 4) & 0x3],                                                      \
+        turbo_centroids_2bit[(qs_b >> 6) & 0x3]);                                                     \
+}
+
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     if (binding_idx == BINDING_IDX_K) {
         switch (FaTypeK) {
@@ -129,6 +189,9 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(k_packed_q8_0)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(k_packed_iq4_nl)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(k_packed_bf16)
+            case GGML_TYPE_TURBO3_0: FA_DEQUANT4_TURBO3_0(k_packed_turbo3_0)
+            case GGML_TYPE_TURBO4_0: FA_DEQUANT4_TURBO4_0(k_packed_turbo4_0)
+            case GGML_TYPE_TURBO2_0: FA_DEQUANT4_TURBO2_0(k_packed_turbo2_0)
         }
     } else {
         switch (FaTypeV) {
@@ -140,6 +203,9 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(v_packed_q8_0)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(v_packed_iq4_nl)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(v_packed_bf16)
+            case GGML_TYPE_TURBO3_0: FA_DEQUANT4_TURBO3_0(v_packed_turbo3_0)
+            case GGML_TYPE_TURBO4_0: FA_DEQUANT4_TURBO4_0(v_packed_turbo4_0)
+            case GGML_TYPE_TURBO2_0: FA_DEQUANT4_TURBO2_0(v_packed_turbo2_0)
         }
     }
     return FLOAT_TYPEV4(0);

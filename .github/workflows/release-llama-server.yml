@@ -52,6 +52,29 @@ jobs:
             archive_name: turboquant-llama-linux-arm64.tar.gz
             platform: linux
 
+          - target: linux-x64-cuda
+            os: ubuntu-24.04
+            cuda_archs: '75-real;80-real;86-real;89-real;90-real;120'
+            cmake_args: >-
+              -DGGML_CUDA=ON
+              -DGGML_NATIVE=OFF
+              -DGGML_OPENMP=ON
+              -DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90-real;120
+            rpath: '$ORIGIN'
+            archive_name: turboquant-llama-linux-x64-cuda.tar.gz
+            platform: linux
+            cuda: true
+
+          - target: linux-x64-vulkan
+            os: ubuntu-24.04
+            cmake_args: >-
+              -DGGML_VULKAN=ON
+              -DGGML_NATIVE=OFF
+              -DGGML_OPENMP=ON
+            rpath: '$ORIGIN'
+            archive_name: turboquant-llama-linux-x64-vulkan.tar.gz
+            platform: linux
+
           - target: windows-x64
             os: windows-2022
             cmake_args: >-
@@ -65,6 +88,30 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Install CUDA toolkit (linux-x64-cuda)
+        if: matrix.target == 'linux-x64-cuda'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # nvcc / headers come from NVIDIA's repo; the driver stays on the user machine
+          wget -qO- https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cuda-toolkit-12-8
+          # keep the runner disk space safe: strip docs and package caches
+          sudo rm -rf /var/lib/apt/lists/* /tmp/cuda-keyring.deb
+          nvcc --version
+
+      - name: Install Vulkan SDK (linux-x64-vulkan)
+        if: matrix.target == 'linux-x64-vulkan'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # headers + glslc for runtime shader compilation
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libvulkan-dev glslc || sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools
+          sudo rm -rf /var/lib/apt/lists/*
 
       - name: Configure and build (macOS / Linux)
         if: matrix.platform != 'windows'
@@ -204,5 +251,7 @@ jobs:
             release-assets/turboquant-llama-macos-arm64.tar.gz
             release-assets/turboquant-llama-linux-x64.tar.gz
             release-assets/turboquant-llama-linux-arm64.tar.gz
+            release-assets/turboquant-llama-linux-x64-cuda.tar.gz
+            release-assets/turboquant-llama-linux-x64-vulkan.tar.gz
             release-assets/turboquant-llama-windows-x64.zip
             release-assets/SHA256SUMS.txt

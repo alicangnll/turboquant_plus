@@ -1,0 +1,112 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : enable
+
+#include "utils.glsl"
+
+// TurboQuant+ WHT rotation (GGML_OP_TURBO_WHT): one workgroup of 128
+// invocations processes one 128-element WHT group within one head.
+// direction=0: signs1 -> butterfly -> signs2*inv_sqrt (Q pre-rotation)
+// direction=1: signs2 -> butterfly -> signs1*inv_sqrt (V un-rotation)
+// tail elements of a head (head_dim % 128) are copied unchanged.
+// Optional InnerQ scale_inv (binding 2): for direction 0 applied before the
+// rotation, for direction 1 after it.
+
+layout (push_constant) uniform parameter
+{
+    uint ne;         // total elements
+    uint head_dim;   // ne[0] of the tensor
+    uint direction;  // 0 = forward, 1 = inverse
+    uint scale_valid;
+    float inv_sqrt;  // 1/sqrt(group_size)
+} p;
+
+layout (binding = 0) readonly buffer A {float data_a[];};
+layout (binding = 1) writeonly buffer D {float data_d[];};
+layout (binding = 2) readonly buffer S {float data_s[];};
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const float turbo_wht_s1[128] = {
+    -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f,
+    -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f,
+    -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
+    1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f,
+    -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f,
+    1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f
+};
+const float turbo_wht_s2[128] = {
+    1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f,
+    1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f,
+    1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
+    1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
+    -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f,
+    1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f,
+    -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f
+};
+
+shared float sx[128];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+
+    // one workgroup per WHT group; groups are laid out as
+    // [n_groups_per_head, n_heads, batches...] matching the CPU kernel mapping
+    const uint wg = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint n_groups_per_head = p.head_dim / 128;
+    const uint n_heads = p.ne / p.head_dim;
+    const uint n_groups = n_groups_per_head * n_heads;
+    if (wg >= n_groups) {
+        return;
+    }
+
+    const uint head_idx    = wg / n_groups_per_head;
+    const uint grp_in_head = wg % n_groups_per_head;
+    const uint base = head_idx * p.head_dim + grp_in_head * 128;
+
+    float x = data_a[base + lid];
+
+    if (p.direction == 0 && p.scale_valid != 0) {
+        x *= data_s[lid];
+    }
+
+    x *= (p.direction == 0) ? turbo_wht_s1[lid] : turbo_wht_s2[lid];
+
+    sx[lid] = x;
+    barrier();
+    for (uint h = 1; h < 128; h <<= 1) {
+        if (lid % (2*h) < h) {
+            const float a = sx[lid];
+            const float b = sx[lid + h];
+            sx[lid]     = a + b;
+            sx[lid + h] = a - b;
+        }
+        barrier();
+    }
+    x = sx[lid] * p.inv_sqrt;
+
+    x *= (p.direction == 0) ? turbo_wht_s2[lid] : turbo_wht_s1[lid];
+
+    if (p.direction != 0 && p.scale_valid != 0) {
+        x *= data_s[lid];
+    }
+
+    data_d[base + lid] = x;
+
+    // tail elements (head_dim % 128): copy unchanged
+    const uint tail = p.head_dim % 128;
+    if (tail != 0) {
+        const uint tail_offset = n_groups_per_head * 128;
+        const uint tail_elems = n_heads * tail;
+        for (uint i = wg; i < tail_elems; i += n_groups) {
+            const uint head = i / tail;
+            const uint t    = i % tail;
+            const uint off  = head * p.head_dim + tail_offset + t;
+            data_d[off] = data_a[off];
+        }
+    }
+}

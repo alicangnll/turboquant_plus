@@ -118,6 +118,92 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+// TurboQuant+ KV cache types
+// LUT-free decode: values are centroid[index] * block norm (norm applied via get_dm
+// or by the FA macros). Block layouts are bit-exact with ggml-common.h.
+#if defined(DATA_A_TURBO3_0)
+const float turbo_centroids_3bit[8] = {
+    -0.190685f, -0.117832f, -0.065717f, -0.021460f,
+     0.021460f,  0.065717f,  0.117832f,  0.190685f
+};
+// index of element j: low 2 bits from qs, bit 2 from signs
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    vec2 r;
+    [[unroll]] for (uint k = 0; k < 2; ++k) {
+        const uint j = iqs + k;
+        const uint q = uint(data_a[a_offset + ib].qs[j/4]);
+        const uint s = uint(data_a[a_offset + ib].signs[j/8]);
+        const uint idx = ((q >> ((j % 4) * 2)) & 0x3) | (((s >> (j % 8)) & 0x1) << 2);
+        r[k] = turbo_centroids_3bit[idx];
+    }
+    return r;
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    // callers pass iqs as a multiple of 4, so elements iqs..iqs+3 share one
+    // qs byte and one signs byte
+    const uint q = uint(data_a_packed16[a_offset + ib].qs[iqs/8]);
+    const uint qs_b = uint((iqs % 8) == 4 ? (q >> 8) : (q & 0xFFu));
+    const uint s = uint(data_a_packed16[a_offset + ib].signs[iqs/16]);
+    const uint sg_b = uint((iqs % 16) < 8 ? (s & 0xFFu) : (s >> 8));
+    const uint sshift = iqs % 8;
+    vec4 r;
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const uint idx = ((qs_b >> (2*k)) & 0x3) | (((sg_b >> (sshift + k)) & 0x1) << 2);
+        r[k] = turbo_centroids_3bit[idx];
+    }
+    return r;
+}
+#endif
+
+#if defined(DATA_A_TURBO4_0)
+const float turbo_centroids_4bit[16] = {
+    -0.173926f, -0.117195f, -0.089527f, -0.068756f,
+    -0.051262f, -0.035597f, -0.020989f, -0.006938f,
+     0.006938f,  0.020989f,  0.035597f,  0.051262f,
+     0.068756f,  0.089527f,  0.117195f,  0.173926f
+};
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    vec2 r;
+    [[unroll]] for (uint k = 0; k < 2; ++k) {
+        const uint j = iqs + k;
+        const uint q = uint(data_a[a_offset + ib].qs[j/2]);
+        r[k] = turbo_centroids_4bit[(q >> ((j % 2) * 4)) & 0xF];
+    }
+    return r;
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    // callers pass iqs as a multiple of 4, so all four values share one uint16
+    const uint16_t q = data_a_packed16[a_offset + ib].qs[iqs/4];
+    vec4 r;
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        r[k] = turbo_centroids_4bit[(uint(q) >> (4*k)) & 0xF];
+    }
+    return r;
+}
+#endif
+
+#if defined(DATA_A_TURBO2_0)
+const float turbo_centroids_2bit[4] = { -0.133462f, -0.039994f, 0.039994f, 0.133462f };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    vec2 r;
+    [[unroll]] for (uint k = 0; k < 2; ++k) {
+        const uint j = iqs + k;
+        const uint q = uint(data_a[a_offset + ib].qs[j/4]);
+        r[k] = turbo_centroids_2bit[(q >> ((j % 4) * 2)) & 0x3];
+    }
+    return r;
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint q = uint(data_a_packed16[a_offset + ib].qs[iqs/8]);
+    const uint qs_b = uint((iqs % 8) == 4 ? (q >> 8) : (q & 0xFFu));
+    vec4 r;
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        r[k] = turbo_centroids_2bit[(qs_b >> (2*k)) & 0x3];
+    }
+    return r;
+}
+#endif
+
 #if defined(DATA_A_Q1_0)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint bits = uint(data_a[a_offset + ib].qs[iqs / 8u]) >> (iqs % 8u);
@@ -575,7 +661,7 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
-#if defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#if defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL) || defined(DATA_A_TURBO3_0) || defined(DATA_A_TURBO4_0) || defined(DATA_A_TURBO2_0)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].d), 0);
 }
