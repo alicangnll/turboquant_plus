@@ -48,7 +48,7 @@ After rotation, scalar quantization at 2–4 bits produces substantially lower r
 | `turbo3` | 3 | ~20.4% | WHT-rotated | Balanced quality/memory |
 | `turbo4` | 4 | ~26.6% | **Natural** | Default; best quality |
 
-**Domain asymmetry (turbo4):** turbo2 and turbo3 store activations in WHT-rotated space. turbo4 stores them in natural space (WHT is skipped during quantization). `llama-graph.cpp` detects `k->type` at runtime and conditionally applies WHT to the query Q before computing Q·K^T, ensuring the inner product is always taken in a consistent domain.
+**Domain asymmetry (turbo4) & QSA indexer protection:** turbo2 and turbo3 store activations in WHT-rotated space. turbo4 stores them in natural space (WHT is skipped during quantization). `llama-graph.cpp` detects `k->type` at runtime and conditionally applies WHT to the query Q before computing Q·K^T, ensuring the inner product is always taken in a consistent domain. For hybrid sparse-attention architectures like **Qwen4-35B-A3B**, `llama-memory-hybrid-idx.cpp` keeps the small QSA indexer KV cache unrotated (`q8_0`) while compressing the main attention KV to `turbo4/turbo3`, preserving **100% exact needle-in-a-haystack recall** on long prompts.
 
 ### Step 3: GPU Dequantization (Metal / CUDA)
 
@@ -125,9 +125,12 @@ T=2  Layer 1: Already prefetched                       → RSS ≈ 1.4 GB
 ...
 ```
 
-### Auto-activation
+### Auto-activation, MoE/SSM Support & `--no-turbo-async`
 
-LLMTuning activates automatically when any `--cache-type-k turbo*` or `--cache-type-v turbo*` flag is present. No separate flag required. The argument parser sets `turbo_async = true`, which causes `llama_context` to instantiate a `llama_tuning_session` at context creation.
+LLMTuning activates automatically when any `--cache-type-k turbo*` or `--cache-type-v turbo*` flag is present (`turbo_async = true`), instantiating `llama_tuning_session` at context creation. It covers both dense layers and **MoE/SSM expert tensors** (`ffn_gate_exps`, `ffn_down_exps`, `ffn_up_exps`, `ffn_*_shexp`, `ssm_in`/`ssm_out`) as well as `CPU_REPACK` / partial-offload host buffers.
+
+- **Live-verified on 16 GB Apple M4 (`Qwen4-35B-A3B UD-IQ2_XXS`, ~22 GB on disk, `-ngl 0`, `--turbo-async`, `turbo4/turbo3`):** Cold Boot evacuates 41 transformer layers + builds TQR (`Pulse Sharding 2.5`), holding **~1.93 GB peak RAM**, **0 swap**, **25.6 tok/s prefill**, and **16.2 tok/s decode** on CPU.
+- **Disabling paging for RAM-resident GPU models:** When the model already fits in unified memory / VRAM (e.g., 16 GB MoE models with `-ngl 99`), pass `--no-turbo-async` alongside `-ctk turbo4 -ctv turbo3` to keep full TurboQuant+ KV compression without SSD weight paging.
 
 ---
 
@@ -208,20 +211,33 @@ The demo scripts compile the engine, present a model menu, download if needed, r
 | Gemma 4 31B Q4_K_M | ~18 GB | Native `gemma4` |
 | Qwen 2.5 Coder 7B Q4_K_M | ~5 GB | Code tasks |
 
+### Long-Context KV Scaling (`turbo4/turbo3`)
+
+| Model | Attention / KV Layout | Native Context | Est. KV @ 1M (`turbo4/turbo3`) | Notes |
+|---|---|---|---|---|
+| **Qwen4-35B-A3B** | 10 full-attn + 30 recurrent (~63 MiB fixed) + `q8_0` QSA indexer | 1M (`1,048,576`) | ~7.3 GiB | **196K live-verified on 16 GB M4** (12.5–12.7 GB RSS); 1M fits 24–32 GB RAM on paper |
+| **Inkling-2-Mini** | 20 SWA (1024) + 8 looped global KV slots | 1M (`1,048,576`) | ~7.0 GiB | `AD-IQ2_M` (8.7 GB) fits 24 GB RAM @ 1M on paper |
+| **Muse-Glimmer-1.5-30B** | 39 SWA (2048) + 13 global (2 KV heads) | 1M (`1,048,576`) | ~3.0 GiB | Lowest KV footprint (512K fits 16 GB on paper), dense 30B decode speed |
+| **Gemma 4 26B-A4B** | Interleaved SWA (1024) + global K=V (`head_dim=512`) | **256K** (`262,144`) | N/A (capped at 256K) | Native training limit is 256K |
+
+> **Reality check for 1M context:** Memory math holds on 24–32 GB unified memory machines, but full-1M prefill on a base M4 takes hours (making prompt caching essential), decode speed drops with full-cache scan bandwidth, and exact needle accuracy with `turbo4/turbo3` has so far been live-verified up to 11K tokens (256K–1M RULER/needle benchmarks are still to be run).
+
 ### Prebuilt Release Packages & `qwen4-mac` Integration
 
-Prebuilt `llama-server`, `llama-cli`, and `llama-bench` bundles (self-contained with `@executable_path` / `$ORIGIN` RPATH) are published under [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases):
+Prebuilt `llama-server`, `llama-cli`, and `llama-bench` bundles (self-contained with `@executable_path` / `$ORIGIN` RPATH, starting from `v1.2.0-b13494`) are published under [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases):
 
 - `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal, embedded kernels)
 - `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
-- `turboquant-llama-windows-x64.zip`
+- `turboquant-llama-windows-x64.zip` *(Windows MSVC support being finalized in CI)*
 
-For models that already fit in RAM (such as 16 GB MoE models), pass `--no-turbo-async` alongside `--cache-type-k turbo4 --cache-type-v turbo3` to get 2.5–4× KV compression at full RAM decode speed without SSD weight eviction. With [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac), simply run:
+In [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac), **TurboQuant+ is the default engine** (`ENGINE=turboquant`) with `--no-turbo-async` by default for 16 GB RAM-resident speed, plus a dedicated `qwen4 llmtuning` toggle for CPU/partial-offload or 70B+ models:
 
 ```bash
-qwen4 engine turboquant   # Auto-downloads OS-appropriate release to ~/.local/lib/turboquant/
-qwen4 profile max16       # 196K–256K context with turbo4/turbo3 KV on 16 GB machines
-qwen4 engine default      # Switch back to stock llama-server anytime for short/2-bit speed
+qwen4 engine turboquant            # Default: auto-downloads OS-appropriate release + sets 196K–256K ctx
+qwen4 engine turboquant --update   # Force re-download the latest prebuilt release
+qwen4 llmtuning [status|on|off]    # Toggle 3-stage LLMTuning SSD weight paging
+qwen4 profile max16                # 196K–256K context with turbo4/turbo3 KV on 16 GB machines
+qwen4 engine default               # Switch back to stock llama-server anytime
 ```
 
 ---

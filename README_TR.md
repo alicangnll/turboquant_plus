@@ -43,9 +43,10 @@ Rotasyondan sonra her eleman bir merkeznoktaya eşlenir. Üç tür desteklenir:
 | `turbo3` | 3 | ~4,9× | WHT-döndürülmüş | Dengeli |
 | `turbo4` | 4 | ~3,76× | **Doğal alan** | En iyi kalite, varsayılan |
 
-> **Önemli — turbo4 alan farkı**: turbo2 ve turbo3, K/V'yi WHT-döndürülmüş alanda depolar. turbo4, K/V'yi **doğal (döndürülmemiş) alanda** depolar. Bu şu anlama gelir:
+> **Önemli — turbo4 alan farkı & QSA indexer koruması**: turbo2 ve turbo3, K/V'yi WHT-döndürülmüş alanda depolar. turbo4, K/V'yi **doğal (döndürülmemiş) alanda** depolar. Bu şu anlama gelir:
 > - turbo2/turbo3 K için: Q@K^T hesaplamadan önce Q'nun da WHT-döndürülmüş olması gerekir
 > - turbo4 K için: Q doğal alanda kalmalıdır
+> - **Qwen4-35B-A3B** gibi hibrit QSA sparse-attention modellerinde `llama-memory-hybrid-idx.cpp`, küçük indexer önbelleğini rotasyonsuz (`q8_0`) tutarak ana KV `turbo4/turbo3` iken uzun prompt'larda **%100 birebir iğne hatırlama** sağlar.
 > `llama-graph.cpp` grafik kodu bunu her katman için otomatik olarak yönetir.
 
 **3. Metal GPU Çekirdekleri**
@@ -101,11 +102,14 @@ GPU bir katmanı bitirdikten hemen sonra, LLMTuning o katmanın ağırlıkları 
 
 LLMTuning, güvenli çalışma kümesi boyutunu belirlemek için `hw.memsize` (macOS) veya `/proc/meminfo` (Linux) okur. Demo betikleri bu bütçeden en uygun `-ngl` (GPU katmanları) ve batch boyutlarını hesaplar — `turboquant/cli_config_export.py` aracılığıyla `tq_cli_config.json`'a aktarılır.
 
-### Otomatik Etkinleştirme
+### Otomatik Etkinleştirme, MoE/SSM Desteği & `--no-turbo-async`
 
-LLMTuning, herhangi bir turbo önbellek türü kullanıldığında otomatik olarak etkinleşir. Ayrı bir bayrak gerekmez — `--cache-type-k turbo*` veya `--cache-type-v turbo*` parametreleri, `turbo_async=true` üzerinden 3 aşamalı asenkron hattı (önceden yükleme → hesaplama → tahliye) tetikler.
+LLMTuning, herhangi bir turbo önbellek türü kullanıldığında otomatik olarak etkinleşir (`--cache-type-k turbo*` veya `--cache-type-v turbo*` parametreleri `turbo_async=true` üzerinden 3 aşamalı hattı tetikler). Yoğun katmanlara ek olarak **MoE/SSM uzman tensörlerini** (`ffn_gate_exps`, `ffn_down_exps`, `ffn_up_exps`, `ffn_*_shexp`, `ssm_in`/`ssm_out`) ve `CPU_REPACK` / kısmi-offload ana bellek tamponlarını da kapsar.
 
 Başlangıçta LLMTuning ayrıca **TQR (TurboQuant Repack)** önbellek dosyalarını yönetir. İlk çalıştırmada, sayfa hizalı yeniden paketlenmiş ağırlıkları `.tqr` dosyasına kaydeder. Sonraki çalıştırmalarda, sıfır tahsisli başlatma için bu dosyadan anında yükleme yapar. Farklı modellere ait eski TQR dosyaları otomatik olarak temizlenir.
+
+- **Canlı doğrulama (16 GB Apple M4, `Qwen4-35B-A3B UD-IQ2_XXS`, diskte ~22 GB, `-ngl 0`, `--turbo-async`, `turbo4/turbo3`):** Soğuk Başlatma 41 katmanı tahliye edip TQR (`Pulse Sharding 2.5`) oluşturur; **~1,93 GB tepe RAM**, **0 swap**, **25,6 tok/s prefill** ve **16,2 tok/s decode** ile CPU üzerinde kararlı üretim yapar.
+- **RAM'e sığan GPU modelleri için (`--no-turbo-async`):** Model zaten birleşik belleğe/VRAM'e sığıyorsa (ör. 16 GB MoE modellerde `-ngl 99`), SSD sayfalama olmadan tam hızda KV sıkıştırması almak için `--no-turbo-async` ekleyin.
 
 ### LLMTuning ile çalıştırma (demo betikleri)
 
@@ -198,19 +202,32 @@ Demo betikleri ve güncel **`llama.cpp` `b13494`** tabanı aşağıdaki modeller
 | Gemma 4 31B (Google) | ~18 GB | Q4_K_M | Native `gemma4` |
 | Qwen 2.5 Coder 7B | ~5 GB | Q4_K_M | Kod odaklı |
 
+### Uzun Bağlam KV Ölçeklemesi (`turbo4/turbo3`)
+
+| Model | Dikkat / KV Mimarisi | Doğal Bağlam | 1M Tahmini KV (`turbo4/turbo3`) | Notlar |
+|---|---|---|---|---|
+| **Qwen4-35B-A3B** | 10 tam dikkat + 30 recurrent (~63 MiB sabit) + `q8_0` QSA indexer | 1M (`1.048.576`) | ~7,3 GiB | **16 GB M4'te 196K canlı doğrulandı** (12,5–12,7 GB RSS); 24–32 GB'ta 1M belleğe sığar |
+| **Inkling-2-Mini** | 20 SWA (1024) + 8 döngülü global KV yuvası | 1M (`1.048.576`) | ~7,0 GiB | `AD-IQ2_M` (8,7 GB) 24 GB RAM'de 1M için kâğıt üzerinde rahat |
+| **Muse-Glimmer-1.5-30B** | 39 SWA (2048) + 13 global (2 KV head) | 1M (`1.048.576`) | ~3,0 GiB | En düşük KV maliyeti (16 GB'ta 512K kâğıt üzerinde sığar), yoğun 30B decode hızı |
+| **Gemma 4 26B-A4B** | SWA (1024) + global K=V (`head_dim=512`) | **256K** (`262.144`) | Yok (256K sınırı) | Doğal eğitim sınırı 256K |
+
+> **1M bağlam gerçeklik notu:** 24–32 GB bellekli makinelerde KV + ağırlık hesabı tutar; ancak temel M4'te tam 1M prefill saatler sürer (prompt önbelleği kritik olur), decode hızı tam önbellek tarama bant genişliğine düşer ve `turbo4/turbo3` ile %100 iğne doğruluğu şimdilik 11K tokenda canlı doğrulandı (256K–1M RULER/iğne testleri ayrıca yapılmalıdır).
+
 ### Hazır Release Paketleri & `qwen4-mac` Entegrasyonu
 
-İşletim sistemine özel derlenmiş `llama-server`, `llama-cli` ve `llama-bench` paketleri [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases) altında yayınlanır:
+İşletim sistemine özel derlenmiş `llama-server`, `llama-cli` ve `llama-bench` paketleri (`v1.2.0-b13494` itibarıyla) [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases) altında yayınlanır:
 - `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal)
 - `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
-- `turboquant-llama-windows-x64.zip`
+- `turboquant-llama-windows-x64.zip` *(Windows MSVC CI düzeltmesi tamamlanıyor)*
 
-RAM'e zaten sığan 16 GB MoE modellerinde SSD ağırlık değişimi olmadan sadece KV sıkıştırması kullanmak için `--no-turbo-async` bayrağını ekleyin. [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac) ile tek komutla kurulur:
+[`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac) içinde **TurboQuant+ artık varsayılan motordur** (`ENGINE=turboquant`); 16 GB RAM içi hız için `--no-turbo-async` varsayılan gelir, CPU/kısmi offload veya 70B+ modeller için `qwen4 llmtuning` anahtarı bulunur:
 
 ```bash
-qwen4 engine turboquant   # İşletim sistemine uygun derlenmiş release paketini otomatik indirir
-qwen4 profile max16       # 16 GB sistemlerde turbo4/turbo3 KV ile 196K–256K context
-qwen4 engine default      # Kısa/2-bit maksimum hız için standart llama-server'a geri döner
+qwen4 engine turboquant            # Varsayılan: OS'e uygun release paketini indirir + 196K–256K context açar
+qwen4 engine turboquant --update   # En güncel hazır paketi yeniden indirir
+qwen4 llmtuning [status|on|off]    # 3 aşamalı LLMTuning SSD ağırlık sayfalamasını açar/kapatır
+qwen4 profile max16                # 16 GB sistemlerde turbo4/turbo3 KV ile 196K–256K context
+qwen4 engine default               # Standart llama-server'a geri döner
 ```
 
 ## Kilometre Taşları
