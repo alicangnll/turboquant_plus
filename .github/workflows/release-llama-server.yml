@@ -167,6 +167,12 @@ jobs:
           fi
           cp llama-cpp-turboquant/LICENSE "${STAGE_DIR}/LICENSE"
 
+          if [[ "${TARGET_NAME}" == "linux-x64-cuda" ]]; then
+            # cudart/cublas are linked dynamically against the CUDA toolkit and are
+            # NOT bundled; users need the CUDA runtime (12.x) + NVIDIA driver installed
+            ldd "${STAGE_DIR}/libggml-cuda.so" | grep -E "cudart|cublas" || true
+          fi
+
           # Relocation smoke test outside the build directory without LD/DYLD overrides
           RELOC_DIR="$(mktemp -d)"
           cp -a "${STAGE_DIR}/." "${RELOC_DIR}/"
