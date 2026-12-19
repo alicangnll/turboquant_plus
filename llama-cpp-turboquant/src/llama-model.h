@@ -1016,6 +1016,11 @@ struct llama_model {
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 
+    // TQR (TurboQuant Repack) Hijacking
+    void * tqr_addr = nullptr;
+    size_t tqr_size = 0;
+    std::string tqr_mapping_path;
+
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 

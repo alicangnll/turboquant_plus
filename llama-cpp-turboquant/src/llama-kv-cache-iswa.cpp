@@ -272,6 +272,24 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
     return kv_swa.get();
 }
 
+ggml_tensor * llama_kv_cache_iswa::get_layer_k(int32_t il) const {
+    if (kv_base) {
+        if (ggml_tensor * t = kv_base->get_layer_k(il)) {
+            return t;
+        }
+    }
+    return kv_swa ? kv_swa->get_layer_k(il) : nullptr;
+}
+
+ggml_tensor * llama_kv_cache_iswa::get_layer_v(int32_t il) const {
+    if (kv_base) {
+        if (ggml_tensor * t = kv_base->get_layer_v(il)) {
+            return t;
+        }
+    }
+    return kv_swa ? kv_swa->get_layer_v(il) : nullptr;
+}
+
 //
 // llama_kv_cache_iswa_context
 //
@@ -352,4 +370,31 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
+}
+
+ggml_tensor * llama_kv_cache_iswa_context::get_turbo_rot_forward() const {
+    if (ctx_base) {
+        if (ggml_tensor * t = ctx_base->get_turbo_rot_forward()) {
+            return t;
+        }
+    }
+    return ctx_swa ? ctx_swa->get_turbo_rot_forward() : nullptr;
+}
+
+ggml_tensor * llama_kv_cache_iswa_context::get_turbo_rot_inverse() const {
+    if (ctx_base) {
+        if (ggml_tensor * t = ctx_base->get_turbo_rot_inverse()) {
+            return t;
+        }
+    }
+    return ctx_swa ? ctx_swa->get_turbo_rot_inverse() : nullptr;
+}
+
+ggml_tensor * llama_kv_cache_iswa_context::get_turbo_innerq_scale_inv() const {
+    if (ctx_base) {
+        if (ggml_tensor * t = ctx_base->get_turbo_innerq_scale_inv()) {
+            return t;
+        }
+    }
+    return ctx_swa ? ctx_swa->get_turbo_innerq_scale_inv() : nullptr;
 }

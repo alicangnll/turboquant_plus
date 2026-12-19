@@ -2243,6 +2243,21 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    cparams.turbo_async         = params.turbo_async;
+    cparams.sparse_v_thresh     = params.sparse_v_thresh;
+
+    // Sparse-V threshold is currently also read from env var in ggml-metal
+    // we set it here to ensure consistency if changed via CLI
+    if (params.sparse_v_thresh >= 0) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%f", params.sparse_v_thresh);
+#if defined(_WIN32)
+        _putenv_s("TURBO_SPARSE_V_THRESHOLD", buf);
+#else
+        setenv("TURBO_SPARSE_V_THRESHOLD", buf, 1);
+#endif
+    }
+
     return cparams;
 }
 

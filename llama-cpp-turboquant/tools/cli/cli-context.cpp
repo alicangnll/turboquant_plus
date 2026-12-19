@@ -426,8 +426,13 @@ int cli_context::run() {
 
     std::string banner;
     banner += "\n";
-    banner += LLAMA_ASCII_LOGO;
-    banner += "\n";
+    const bool is_turbo = params.turbo_async ||
+                          params.cache_type_k == GGML_TYPE_TURBO2_0 || params.cache_type_k == GGML_TYPE_TURBO3_0 || params.cache_type_k == GGML_TYPE_TURBO4_0 ||
+                          params.cache_type_v == GGML_TYPE_TURBO2_0 || params.cache_type_v == GGML_TYPE_TURBO3_0 || params.cache_type_v == GGML_TYPE_TURBO4_0;
+    if (!is_turbo) {
+        banner += LLAMA_ASCII_LOGO;
+        banner += "\n";
+    }
     banner += "build      : " + build_info + "\n";
     banner += "model      : " + model_name + "\n";
     if (!model_ftype.empty()) {

@@ -212,6 +212,14 @@ llama_memory_recurrent * llama_memory_hybrid_iswa::get_mem_recr() const {
     return mem_recr.get();
 }
 
+ggml_tensor * llama_memory_hybrid_iswa::get_layer_k(int32_t il) const {
+    return mem_attn ? mem_attn->get_layer_k(il) : nullptr;
+}
+
+ggml_tensor * llama_memory_hybrid_iswa::get_layer_v(int32_t il) const {
+    return mem_attn ? mem_attn->get_layer_v(il) : nullptr;
+}
+
 //
 // llama_memory_hybrid_iswa_context
 //
@@ -280,6 +288,18 @@ const llama_ubatch & llama_memory_hybrid_iswa_context::get_ubatch() const {
 
 const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn() const {
     return static_cast<const llama_kv_cache_iswa_context *>(ctx_attn.get());
+}
+
+ggml_tensor * llama_memory_hybrid_iswa_context::get_turbo_rot_forward() const {
+    return ctx_attn ? ctx_attn->get_turbo_rot_forward() : nullptr;
+}
+
+ggml_tensor * llama_memory_hybrid_iswa_context::get_turbo_rot_inverse() const {
+    return ctx_attn ? ctx_attn->get_turbo_rot_inverse() : nullptr;
+}
+
+ggml_tensor * llama_memory_hybrid_iswa_context::get_turbo_innerq_scale_inv() const {
+    return ctx_attn ? ctx_attn->get_turbo_innerq_scale_inv() : nullptr;
 }
 
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {

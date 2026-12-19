@@ -10,9 +10,11 @@
 #include "llama-model-loader.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
+#include "llama-repack.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-cpu.h"
 #include "ggml-backend.h"
 #include "gguf.h"
 
@@ -323,6 +325,21 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
+
+        // TQR Hijack: Early detection and registration before load_tensors
+        if (!fname.empty() && !params.vocab_only) {
+            std::string tqr_path = fname + ".tqr";
+            size_t tqr_size = 0;
+            void * tqr_addr = llama_mmap_file(tqr_path.c_str(), &tqr_size);
+            if (tqr_addr) {
+                LLAMA_LOG_INFO("%s: [TURBO] Found TQR file %s (size: %zu). Enabling Zero-Allocation Hijacking.\n",
+                               __func__, tqr_path.c_str(), tqr_size);
+                ggml_cpu_repack_register_tqr(tqr_addr, tqr_size);
+                model_ptr->tqr_addr = tqr_addr;
+                model_ptr->tqr_size = tqr_size;
+                model_ptr->tqr_mapping_path = tqr_path;
+            }
+        }
 
         bool ok = llama_prepare_model_devices(params, model_ptr.get());
         if (!ok) {

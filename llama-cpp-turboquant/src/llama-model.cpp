@@ -20,6 +20,12 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-cpu.h"
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cassert>
@@ -1588,6 +1594,18 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+
+#if !defined(_WIN32)
+    if (tqr_addr) {
+        munmap(tqr_addr, tqr_size);
+        ggml_cpu_repack_unregister_tqr();
+    }
+
+    if (!tqr_mapping_path.empty()) {
+        LLAMA_LOG_INFO("%s: [TURBO] Cleaning up TQR cache file: %s\n", __func__, tqr_mapping_path.c_str());
+        unlink(tqr_mapping_path.c_str());
+    }
+#endif
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {

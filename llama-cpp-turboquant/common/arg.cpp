@@ -289,6 +289,9 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
+    GGML_TYPE_TURBO2_0,
+    GGML_TYPE_TURBO3_0,
+    GGML_TYPE_TURBO4_0,
 };
 
 ggml_type common_parse_kv_cache_type(const std::string & s) {
@@ -1807,6 +1810,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                            }
                        }).set_env("LLAMA_ARG_FLASH_ATTN"));
     add_opt(common_arg(
+        {"--turbo-async"},
+        {"--no-turbo-async"},
+        string_format("enable TurboQuant async 3-stage pipeline (default: %s; auto-enabled with turbo KV cache unless --no-turbo-async is set)", params.turbo_async ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.turbo_async          = value;
+            params.turbo_async_explicit = true;
+        }
+    ).set_env("LLAMA_ARG_TURBO_ASYNC"));
+    add_opt(common_arg(
+        {"--sparse-v-threshold"}, "N",
+        string_format("attention weight threshold for Sparse-V dequantization (default: %f)", params.sparse_v_thresh),
+        [](common_params & params, const std::string & value) {
+            params.sparse_v_thresh = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_SPARSE_V_THRESHOLD"));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {
@@ -2488,6 +2507,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.cache_type_k = kv_cache_type_from_str(value);
+            if (!params.turbo_async_explicit &&
+                (params.cache_type_k == GGML_TYPE_TURBO2_0 || params.cache_type_k == GGML_TYPE_TURBO3_0 || params.cache_type_k == GGML_TYPE_TURBO4_0)) {
+                params.turbo_async = true;
+            }
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -2501,6 +2524,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.cache_type_v = kv_cache_type_from_str(value);
+            if (!params.turbo_async_explicit &&
+                (params.cache_type_v == GGML_TYPE_TURBO2_0 || params.cache_type_v == GGML_TYPE_TURBO3_0 || params.cache_type_v == GGML_TYPE_TURBO4_0)) {
+                params.turbo_async = true;
+            }
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(

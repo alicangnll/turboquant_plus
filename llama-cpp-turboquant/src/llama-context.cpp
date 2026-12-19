@@ -672,11 +672,48 @@ llama_context::llama_context(
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
     }
+
+    // Respect params.turbo_async (set by CLI auto-enable or explicit --turbo-async / --no-turbo-async)
+    // and optional TURBO_ASYNC_PIPELINE env override. Do NOT force-enable from type_k/type_v alone
+    // so --no-turbo-async always keeps the CPU async pipeline disabled.
+    bool use_async = params.turbo_async;
+    if (!use_async) {
+        const char * env = getenv("TURBO_ASYNC_PIPELINE");
+        if (env && atoi(env)) {
+            use_async = true;
+        }
+    }
+
+    // If ALL model layer weights are on GPU (non-host) buffers, the CPU async
+    // pipeline (prefetch/unload/compress) has no host RAM weights to manage.
+    if (use_async && !model.layers.empty()) {
+        const struct ggml_tensor * probe = nullptr;
+        for (const auto & layer : model.layers) {
+            if (layer.wq)   { probe = layer.wq;   break; }
+            if (layer.wqkv) { probe = layer.wqkv; break; }
+            if (layer.wk)   { probe = layer.wk;   break; }
+        }
+        if (probe && probe->buffer && !ggml_backend_buffer_is_host(probe->buffer)) {
+            LLAMA_LOG_INFO("%s: TurboQuant: All layer weights are on GPU — "
+                           "skipping CPU async pipeline (no RAM to manage).\n", __func__);
+            use_async = false;
+        }
+    }
+
+    if (use_async && !model.no_alloc()) {
+        LLAMA_LOG_INFO("%s: TurboQuant: Initializing async 3-stage pipeline...\n", __func__);
+        tuning_session = std::make_unique<llama_tuning_session>(*this);
+        LLAMA_LOG_INFO("%s: TurboQuant: Async 3-stage pipeline initialized.\n", __func__);
+    }
 }
 
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (tuning_session) {
+        tuning_session->shutdown();
+    }
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -999,7 +1036,23 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+    // [ULTRA-LOW RAM] Shrink compute buffer reservation.
+    // TURBO_ULTRA_LOW_RAM=1  -> cap at 128 tokens (~200 MB savings on 8B models)
+    // TURBO_RESERVE_TOKENS=N -> override to exactly N tokens for maximum control.
+    {
+        const char * reserve_override = getenv("TURBO_RESERVE_TOKENS");
+        if (reserve_override) {
+            const uint32_t cap = (uint32_t)std::max(32, atoi(reserve_override));
+            n_tokens = std::min(n_tokens, cap);
+        } else {
+            const char * ultra_low = getenv("TURBO_ULTRA_LOW_RAM");
+            if (ultra_low && atoi(ultra_low) == 1) {
+                n_tokens = std::min(n_tokens, 128u);
+            }
+        }
+    }
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -3469,7 +3522,25 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    ggml_status status = GGML_STATUS_SUCCESS;
+
+    if (tuning_session) {
+        // 1. Ensure previous KV compression is completely finished
+        tuning_session->wait_all();
+
+        // 2. Set the evaluation callback to handle per-layer sharding/unloading
+        ggml_backend_sched_set_eval_callback(sched.get(), tuning_eval_callback, this);
+
+        // 3. Start prefetching weights for physical Layer 0
+        if (!model.layers.empty()) {
+            tuning_session->prefetcher->prefetch(0);
+        }
+
+        // 4. Start compute for current pass (Asynchronous)
+        status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    } else {
+        status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -3583,6 +3654,17 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
             ggml_set_name(cur, name);
+        }
+
+        if (tuning_session && il >= 0) {
+            // Precise landmarks for Pulse Sharding 2.0
+            if (strcmp(name, "kqv_out") == 0) {
+                attn_ends[cur] = il;
+            }
+            if (strcmp(name, "l_out") == 0 || strcmp(name, "ffn_out") == 0 || strcmp(name, "ffn_moe_out") == 0) {
+                ffn_ends[cur] = il;
+                layer_ends[cur] = il;
+            }
         }
 
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
@@ -4852,6 +4934,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.sparse_v_thresh             =*/ 1e-6f,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -4860,6 +4943,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.turbo_async                 =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -4949,6 +5033,14 @@ llama_context * llama_init_from_model(
         }
     }
 
+    // TurboQuant cache types require flash attention — auto-enable if disabled
+    if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED &&
+        (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 || params.type_k == GGML_TYPE_TURBO4_0 ||
+         params.type_v == GGML_TYPE_TURBO2_0 || params.type_v == GGML_TYPE_TURBO3_0 || params.type_v == GGML_TYPE_TURBO4_0)) {
+        LLAMA_LOG_WARN("%s: turbo cache types require flash_attn — enabling automatically\n", __func__);
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
+
     if (ggml_is_quantized(params.type_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
@@ -4962,8 +5054,16 @@ llama_context * llama_init_from_model(
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size = ggml_blck_size(params.type_k);
+        const bool k_is_turbo = (params.type_k == GGML_TYPE_TURBO2_0 ||
+                                 params.type_k == GGML_TYPE_TURBO3_0 ||
+                                 params.type_k == GGML_TYPE_TURBO4_0);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
+            uint32_t head_k = model->hparams.n_embd_head_k(il);
+            // Turbo types zero-pad heads to next multiple of 128 in llama-kv-cache.cpp
+            if (k_is_turbo && head_k % 128 != 0) {
+                head_k = ((head_k + 127) / 128) * 128;
+            }
+            if (head_k % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
                     __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
                 return nullptr;
@@ -4973,8 +5073,17 @@ llama_context * llama_init_from_model(
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
         const uint32_t blck_size = ggml_blck_size(params.type_v);
+        const bool v_is_turbo = (params.type_v == GGML_TYPE_TURBO2_0 ||
+                                 params.type_v == GGML_TYPE_TURBO3_0 ||
+                                 params.type_v == GGML_TYPE_TURBO4_0);
+        const bool is_mla = model->hparams.is_mla();
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
+            uint32_t head_v = model->hparams.n_embd_head_v(il);
+            // Turbo types zero-pad; MLA has no separate V cache (V = view of K)
+            if (v_is_turbo && !is_mla && head_v % 128 != 0) {
+                head_v = ((head_v + 127) / 128) * 128;
+            }
+            if (head_v % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
                     __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
                 return nullptr;
@@ -5623,4 +5732,43 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+bool llama_context::tuning_eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * ctx = (llama_context *) user_data;
+    if (ask) return true; // PRE-OP: Continue
+
+    // Fast-path: during generation (single token) there is nothing to pipeline.
+    // Skip all map lookups — avoids ~6400 std::map::find() calls per forward pass.
+    if (!ctx->tuning_session || ctx->n_queued_tokens <= 1) return true;
+
+    // [PULSE PHASE 1] End of Attention
+    auto it_attn = ctx->attn_ends.find(t);
+    if (it_attn != ctx->attn_ends.end()) {
+        int il = it_attn->second;
+        // Immediate Evacuation of Attention weights + Prefetch of FFN weights
+        ctx->tuning_session->prefetcher->unload_partial(il, true, false); // Unload Attn
+        ctx->tuning_session->prefetcher->prefetch_partial(il, false, true); // Prefetch FFN
+    }
+
+    // [PULSE PHASE 2] End of FFN (End of Layer)
+    auto it_ffn = ctx->ffn_ends.find(t);
+    if (it_ffn != ctx->ffn_ends.end()) {
+        int il = it_ffn->second;
+
+        // 1. Evacuate FFN weights
+        ctx->tuning_session->prefetcher->unload_partial(il, false, true); // Unload FFN
+
+        // 2. Head-start Prefetch of NEXT layer Attention
+        if (il + 1 < (int)ctx->get_model().layers.size()) {
+            ctx->tuning_session->prefetcher->prefetch_partial(il + 1, true, false); // Prefetch next Attn
+        }
+
+        // 3. Trigger KV Compression
+        struct ggml_tensor * k = ctx->memory ? ctx->memory->get_layer_k(il) : nullptr;
+        struct ggml_tensor * v = ctx->memory ? ctx->memory->get_layer_v(il) : nullptr;
+        ctx->tuning_session->compressor->compress_async(il, k, v);
+    }
+
+    return true;
 }

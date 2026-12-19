@@ -207,6 +207,25 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    // TurboQuant: get rotation matrices (stored as row-major C arrays)
+    // turbo_rotation = R (forward rotation, for Q pre-rotate-queries)
+    // turbo_rotation_inv = R^T = R^{-1} (inverse rotation, for V output un-rotation)
+    ggml_tensor * get_turbo_rotation() const { return turbo_rotation; }
+    ggml_tensor * get_turbo_rotation_inv() const { return turbo_rotation_inv; }
+
+    // Accessors for internal layer tensors (used by LLMTuning)
+    ggml_tensor * get_layer_k(int32_t il) const override {
+        auto it = map_layer_ids.find(il);
+        return it != map_layer_ids.end() ? layers[it->second].k : nullptr;
+    }
+    ggml_tensor * get_layer_v(int32_t il) const override {
+        auto it = map_layer_ids.find(il);
+        return it != map_layer_ids.end() ? layers[it->second].v : nullptr;
+    }
+
+    // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization
+    ggml_tensor * get_turbo_innerq_scale_inv() const { return turbo_innerq_scale_inv; }
+
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
@@ -294,9 +313,21 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // Lazy encoding: hot zone (f16, recent window_size cells) + cold zone (turbo2, rest).
+        // Null when TURBO_LAZY_WINDOW is not set (normal path, no overhead).
+        ggml_tensor * k_hot = nullptr;  // f16, [n_embd_k_gqa, lazy_window]
+        ggml_tensor * v_hot = nullptr;  // f16, [n_embd_v_gqa, lazy_window]
+        std::vector<ggml_tensor *> k_hot_stream;
+        std::vector<ggml_tensor *> v_hot_stream;
     };
 
     bool v_trans = true;  // the value tensor is transposed
+
+    // Lazy encoding: 0 = disabled. When >0, the last `lazy_window` cells of each
+    // layer are stored in f16 (hot zone) and the rest in turbo2 (cold zone).
+    // Set via env var TURBO_LAZY_WINDOW=<n> (e.g. 64).
+    uint32_t lazy_window = 0;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
@@ -350,6 +381,13 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // TurboQuant rotation matrices (128x128, row-major stored)
+    ggml_tensor * turbo_rotation     = nullptr; // R (forward rotation)
+    ggml_tensor * turbo_rotation_inv = nullptr; // R^T = R^{-1} (inverse rotation)
+
+    // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization (128 floats)
+    ggml_tensor * turbo_innerq_scale_inv = nullptr;
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -438,6 +476,17 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    // TurboQuant rotation accessors
+    ggml_tensor * get_turbo_rotation() const;
+    ggml_tensor * get_turbo_rotation_inv() const;
+
+    // Override virtual methods from llama_memory_context_i
+    ggml_tensor * get_turbo_rot_forward() const override;
+    ggml_tensor * get_turbo_rot_inverse() const override;
+
+    // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization
+    ggml_tensor * get_turbo_innerq_scale_inv() const override;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

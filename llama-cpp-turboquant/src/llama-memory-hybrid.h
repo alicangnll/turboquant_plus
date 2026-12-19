@@ -59,6 +59,9 @@ public:
 
     bool get_can_shift() const override;
 
+    struct ggml_tensor * get_layer_k(int32_t il) const override;
+    struct ggml_tensor * get_layer_v(int32_t il) const override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -120,6 +123,11 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+
+    // TurboQuant: delegate to the KV cache context
+    ggml_tensor * get_turbo_rot_forward() const override;
+    ggml_tensor * get_turbo_rot_inverse() const override;
+    ggml_tensor * get_turbo_innerq_scale_inv() const override;
 
     //
     // llama_memory_hybrid_context

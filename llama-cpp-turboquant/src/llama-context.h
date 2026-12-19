@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-llmtuning.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -299,6 +300,8 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    static bool tuning_eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -545,4 +548,10 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // LLMTuning asynchronous 3-stage pipeline state
+    mutable std::map<struct ggml_tensor *, int> layer_ends;
+    mutable std::map<struct ggml_tensor *, int> attn_ends;
+    mutable std::map<struct ggml_tensor *, int> ffn_ends;
+    std::unique_ptr<llama_tuning_session> tuning_session;
 };
