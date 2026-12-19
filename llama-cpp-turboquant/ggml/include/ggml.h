@@ -2547,6 +2547,8 @@ extern "C" {
             int                   group_size,    // 0 = auto (64 or 128 from ne[0])
             struct ggml_tensor  * scale);        // NULL = no InnerQ scaling
 
+    GGML_API void ggml_turbo_set_cpu_wht_group_size(int group_size);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

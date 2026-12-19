@@ -25,6 +25,10 @@ __attribute__ ((visibility ("default")))
 #endif
 int turbo3_cpu_wht_group_size = 0;
 
+void ggml_turbo_set_cpu_wht_group_size(int group_size) {
+    turbo3_cpu_wht_group_size = group_size;
+}
+
 /* ---------- constants ---------- */
 
 #define TURBO_SEED_ROTATION 42
