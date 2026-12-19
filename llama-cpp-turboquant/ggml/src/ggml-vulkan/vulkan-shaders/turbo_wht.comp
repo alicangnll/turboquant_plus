@@ -99,7 +99,7 @@ void main() {
 
     // tail elements (head_dim % 128): copy unchanged
     const uint tail = p.head_dim % 128;
-    if (tail != 0) {
+    if (tail != 0 && lid == 0) {
         const uint tail_offset = n_groups_per_head * 128;
         const uint tail_elems = n_heads * tail;
         for (uint i = wg; i < tail_elems; i += n_groups) {
