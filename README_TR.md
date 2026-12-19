@@ -244,7 +244,9 @@ qwen4 engine default               # Standart llama-server'a geri döner
 ---
 
 ## Benchmark
-![Benchmark Results](benchmark/benchmark_results_8b.png)
+![Apple M4 16 GB Canlı Ölçümler — TurboQuant+ & LLMTuning](benchmark/benchmark_m4_16gb_turboquant.png)
+
+![8B Baseline Benchmark Sonuçları](benchmark/benchmark_results_8b.png)
 
 ## Kaynakça
 

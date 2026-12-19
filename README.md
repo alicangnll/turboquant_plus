@@ -156,7 +156,9 @@ For a 70B model (Q4_K_M, ~40 GB on disk):
 ---
 
 ## Benchmark
-![Benchmark Results](benchmark/benchmark_results_8b.png)
+![Apple M4 16 GB Live Benchmarks — TurboQuant+ & LLMTuning](benchmark/benchmark_m4_16gb_turboquant.png)
+
+![8B Baseline Benchmark Results](benchmark/benchmark_results_8b.png)
 
 ## Quick Start
 
