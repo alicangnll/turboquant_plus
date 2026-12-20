@@ -185,7 +185,9 @@ jobs:
           else
             cp -a build/bin/lib*.so* "${STAGE_DIR}/"
           fi
-          cp llama-cpp-turboquant/LICENSE "${STAGE_DIR}/LICENSE"
+          cp LICENSE "${STAGE_DIR}/LICENSE"
+          cp NOTICE "${STAGE_DIR}/NOTICE"
+          cp llama-cpp-turboquant/LICENSE "${STAGE_DIR}/LICENSE-llama.cpp"
 
           # Relocation smoke test outside the build directory without build-tree LD/DYLD overrides
           RELOC_DIR="$(mktemp -d)"
@@ -225,7 +227,9 @@ jobs:
           Copy-Item "$binDir/llama-cli.exe" $stageDir/
           Copy-Item "$binDir/llama-bench.exe" $stageDir/
           Copy-Item "$binDir/*.dll" $stageDir/
-          Copy-Item "llama-cpp-turboquant/LICENSE" "$stageDir/LICENSE"
+          Copy-Item "LICENSE" "$stageDir/LICENSE"
+          Copy-Item "NOTICE" "$stageDir/NOTICE"
+          Copy-Item "llama-cpp-turboquant/LICENSE" "$stageDir/LICENSE-llama.cpp"
 
           # Relocation smoke test in a fresh temp directory
           $relocDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tq-reloc-" + [System.Guid]::NewGuid().ToString("N"))

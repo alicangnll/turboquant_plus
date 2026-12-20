@@ -1,0 +1,14 @@
+turboquant_plus
+Copyright 2026 Tom Turney
+
+This product includes software developed by Tom Turney
+(https://github.com/TheTom/turboquant_plus).
+
+Modifications and additional engineering (llama.cpp b13494 rebase, Metal QSA
+sparse Flash Attention & zero-scratch KV optimization, Vulkan TurboQuant+
+backend, CUDA fixes, LLMTuning MoE/Windows support, and multi-platform release
+packaging) Copyright 2026 Alican Gonullu
+(https://github.com/alicangnll/turboquant_plus).
+
+This product also includes llama.cpp / ggml licensed under the MIT License
+(https://github.com/ggml-org/llama.cpp, see llama-cpp-turboquant/LICENSE).
