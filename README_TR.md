@@ -216,9 +216,11 @@ Demo betikleri ve güncel **`llama.cpp` `b13494`** tabanı aşağıdaki modeller
 ### Hazır Release Paketleri & `qwen4-mac` Entegrasyonu
 
 İşletim sistemine özel derlenmiş `llama-server`, `llama-cli` ve `llama-bench` paketleri (`v1.2.0-b13494` itibarıyla) [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases) altında yayınlanır:
-- `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal)
-- `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
-- `turboquant-llama-windows-x64.zip`
+- `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal, gömülü shader'lar)
+- `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz` (Linux CPU)
+- `turboquant-llama-linux-x64-cuda.tar.gz` (Linux NVIDIA CUDA 12.8)
+- `turboquant-llama-linux-x64-vulkan.tar.gz` (Linux Vulkan — AMD/Intel/NVIDIA)
+- `turboquant-llama-windows-x64.zip` (Windows x64)
 
 [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac) içinde **TurboQuant+ varsayılan motordur** (`ENGINE=turboquant`). **Homebrew** (macOS Apple Silicon / Linuxbrew) veya `install.sh` / `install.ps1` ile tek komutla kurulur:
 
@@ -245,6 +247,30 @@ qwen4 engine default               # Standart llama-server'a geri döner
 
 ## Benchmark
 ![Apple M4 16 GB Canlı Ölçümler — TurboQuant+ & LLMTuning](benchmark/benchmark_m4_16gb_turboquant.png)
+
+### Soğuk NVMe SSD Blok Okuma Gecikmesi (Apple M4 Mac mini, `F_NOCACHE`)
+
+Apple M4 Mac mini (16 GB Birleşik Bellek, baz 256 GB NVMe SSD) üzerinde `fcntl(F_NOCACHE)` kullanılarak, OS sayfa önbelleği baypas edilip hiç okunmamış `11,62 GB` GGUF dosyasında çakışmayan rastgele ofsetlerle (QD=1) doğrudan ölçülmüştür. Sıralı soğuk NVMe okuma (512 MB): **2.129 – 2.349 MB/s**.
+
+| Blok Boyutu | Ortalama Gecikme | p50 | p95 | Efektif Bant Genişliği |
+|---|---:|---:|---:|---:|
+| **4 KB** (tek sayfa / Engram fault) | 0,109 ms | 0,116 ms | 0,122 ms | 38 MB/s |
+| **64 KB** | 0,134 ms | 0,136 ms | 0,157 ms | 489 MB/s |
+| **256 KB** | 0,259 ms | 0,255 ms | 0,319 ms | 1.012 MB/s |
+| **1 MB** (`1.024 KB`) | 0,742 ms | 0,741 ms | 0,834 ms | 1.413 MB/s |
+| **4 MB** (`4.096 KB`) | 2,046 ms | 2,039 ms | 2,135 ms | 2.050 MB/s |
+| **16 MB** (`16.384 KB`) | 7,143 ms | 7,108 ms | 7,528 ms | 2.349 MB/s |
+
+### Soğuk KV Blok Geri Okuma (SSD) vs. Yeniden Prefill (`Qwen4-35B-A3B`, `turbo4/turbo3`)
+
+`Qwen4-35B-A3B` (`qwen4exp`) 41 katmanda 10 tam dikkat (`2 KV head × 256 dim`) ve 31 sabit boyutlu DeltaNet/SSM katmanı içerir: `turbo4/turbo3` KV boyutu **4,84 KB/token** (`q8_0` QSA indexer dahil **~10,16 KB/token**). M4 üzerinde ölçülen prefill hızı: **~264 – 272 tok/s** (~3,7 ms/token).
+
+| Blok Granülaritesi | KV Blok Boyutu (`turbo4/turbo3` — saf / indexer dahil) | Soğuk NVMe Okuma | Yeniden Prefill (~270 tok/s) | Kazanç (Geri Okuma vs. Yeniden Hesaplama) |
+|---|---:|---:|---:|---:|
+| **256 token** | 1,2 MB / 2,5 MB | ~0,9 – 1,5 ms | ~950 ms | **~600 – 1.000×** |
+| **1.024 token** | 4,8 MB / 10,2 MB | ~2,4 – 4,8 ms | ~3.790 ms (~3,8 sn) | **~800 – 1.500×** |
+
+> **Kritik mimari ayrım:** Soğuk SSD blok geri yükleme, prefix/oturum geri getirmede ve sparse top-K blok çekmede yeniden prefill'den 2–3 mertebe daha hızlıdır. Ancak *her decode adımında* GB'larca soğuk KV'yi ~2,3 GB/s SSD'den taramak üretim hızını darboğaza sokar; bu nedenle TurboQuant+ KV önbelleğini sıkıştırarak Birleşik Bellekte tutar (~1,6 GB @ 160K, ~10 GB @ 1M), SSD I/O ise Engram (`--lazy-mode`) ve soğuk blok/prefix geri yükleme senaryolarında kullanılır.
 
 ![8B Baseline Benchmark Sonuçları](benchmark/benchmark_results_8b.png)
 

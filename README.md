@@ -158,6 +158,30 @@ For a 70B model (Q4_K_M, ~40 GB on disk):
 ## Benchmark
 ![Apple M4 16 GB Live Benchmarks — TurboQuant+ & LLMTuning](benchmark/benchmark_m4_16gb_turboquant.png)
 
+### Cold NVMe SSD Block Read Latency (Apple M4 Mac mini, `F_NOCACHE`)
+
+Measured directly on an Apple M4 Mac mini (16 GB Unified Memory, base 256 GB NVMe SSD) using `fcntl(F_NOCACHE)` on an untouched 11.62 GB GGUF file (bypassing OS page cache, strictly non-overlapping offsets, QD=1). Sequential cold NVMe read (512 MB): **2,129 – 2,349 MB/s**.
+
+| Block Size | Avg Latency | p50 | p95 | Effective Bandwidth |
+|---|---:|---:|---:|---:|
+| **4 KB** (single page / Engram fault) | 0.109 ms | 0.116 ms | 0.122 ms | 38 MB/s |
+| **64 KB** | 0.134 ms | 0.136 ms | 0.157 ms | 489 MB/s |
+| **256 KB** | 0.259 ms | 0.255 ms | 0.319 ms | 1,012 MB/s |
+| **1 MB** (`1,024 KB`) | 0.742 ms | 0.741 ms | 0.834 ms | 1,413 MB/s |
+| **4 MB** (`4,096 KB`) | 2.046 ms | 2.039 ms | 2.135 ms | 2,050 MB/s |
+| **16 MB** (`16,384 KB`) | 7.143 ms | 7.108 ms | 7.528 ms | 2,349 MB/s |
+
+### Cold KV Block Restore (SSD) vs. Re-Prefill (`Qwen4-35B-A3B`, `turbo4/turbo3`)
+
+`Qwen4-35B-A3B` (`qwen4exp`) has 10 full-attention layers (`2 KV heads × 256 dim`) and 31 constant-state DeltaNet/SSM layers: `turbo4/turbo3` KV is **4.84 KB/token** (**~10.16 KB/token** including `q8_0` QSA indexer). Measured M4 prefill throughput: **~264 – 272 tok/s** (~3.7 ms/token).
+
+| Block Granularity | KV Block Size (`turbo4/turbo3` — pure / w/ indexer) | Cold NVMe Read | Re-Prefill (~270 tok/s) | Speedup (Restore vs. Recompute) |
+|---|---:|---:|---:|---:|
+| **256 tokens** | 1.2 MB / 2.5 MB | ~0.9 – 1.5 ms | ~950 ms | **~600 – 1,000×** |
+| **1,024 tokens** | 4.8 MB / 10.2 MB | ~2.4 – 4.8 ms | ~3,790 ms (~3.8 s) | **~800 – 1,500×** |
+
+> **Key architectural distinction:** Cold SSD block restore beats re-prefill by 2–3 orders of magnitude for prefix/session recovery and sparse top-K block fetches. Streaming multi-GB cold KV from a ~2.3 GB/s SSD on *every decode step* would still bottleneck token generation — which is why TurboQuant+ compresses KV to stay resident in Unified Memory (~1.6 GB @ 160K, ~10 GB @ 1M), while SSD I/O handles Engram (`--lazy-mode`) and cold block/prefix restore.
+
 ![8B Baseline Benchmark Results](benchmark/benchmark_results_8b.png)
 
 ## Quick Start
@@ -229,8 +253,10 @@ The demo scripts compile the engine, present a model menu, download if needed, r
 Prebuilt `llama-server`, `llama-cli`, and `llama-bench` bundles (self-contained with `@executable_path` / `$ORIGIN` RPATH, starting from `v1.2.0-b13494`) are published under [GitHub Releases](https://github.com/alicangnll/turboquant_plus/releases):
 
 - `turboquant-llama-macos-arm64.tar.gz` (Apple Silicon Metal, embedded kernels)
-- `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz`
-- `turboquant-llama-windows-x64.zip`
+- `turboquant-llama-linux-x64.tar.gz` / `turboquant-llama-linux-arm64.tar.gz` (Linux CPU)
+- `turboquant-llama-linux-x64-cuda.tar.gz` (Linux NVIDIA CUDA 12.8)
+- `turboquant-llama-linux-x64-vulkan.tar.gz` (Linux Vulkan — AMD/Intel/NVIDIA)
+- `turboquant-llama-windows-x64.zip` (Windows x64)
 
 In [`alicangnll/qwen4-mac`](https://github.com/alicangnll/qwen4-mac), **TurboQuant+ is the default engine** (`ENGINE=turboquant`). Install in one command via **Homebrew** (macOS Apple Silicon / Linuxbrew) or `install.sh` / `install.ps1`:
 
