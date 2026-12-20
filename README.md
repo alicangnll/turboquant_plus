@@ -28,6 +28,8 @@ Running large language models (LLMs) locally is constrained by two independent b
 
 ## Module 1 — TurboQuant+ (KV Cache Compression)
 
+![TurboQuant+ KV Cache Compression Algorithm (PolarQuant + WHT)](docs/diagrams/turboquant_algorithm.png)
+
 TurboQuant+ implements the **PolarQuant** algorithm [[2]](https://arxiv.org/abs/2504.19874). It operates on the attention key and value tensors written to the KV cache during each forward pass.
 
 ### Step 1: Walsh-Hadamard Transform
@@ -68,6 +70,8 @@ Asymmetric K/V types are supported. K is less precision-sensitive (used only in 
 ---
 
 ## Module 2 — LLMTuning (Weight Memory Virtualization)
+
+![LLMTuning 3-Stage Async Weight Paging & Memory Hierarchy](docs/diagrams/llmtuning_pipeline.png)
 
 LLMTuning treats physical RAM as a fixed-capacity cache in front of the SSD, with transformer layers as the cache lines. It is implemented in `llama-llmtuning.cpp` as a three-stage concurrent pipeline.
 

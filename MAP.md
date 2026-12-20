@@ -37,6 +37,8 @@ User Prompt
 
 ## 2. TurboQuant+: Data Flow
 
+![TurboQuant+ KV Cache Compression Algorithm](docs/diagrams/turboquant_algorithm.png)
+
 ### 2.1 Quantization — Write Path (storing K/V into cache)
 
 ```
@@ -95,6 +97,8 @@ FA output  [in V's domain]
 ---
 
 ## 3. LLMTuning: Concurrency Model
+
+![LLMTuning 3-Stage Async Weight Paging & Memory Hierarchy](docs/diagrams/llmtuning_pipeline.png)
 
 ### 3.1 Three-Stage Async Pipeline
 

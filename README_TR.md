@@ -22,6 +22,8 @@
 
 ## Direk 1: TurboQuant+ (KV Önbellek Sıkıştırma)
 
+![TurboQuant+ KV Önbellek Sıkıştırma Algoritması (PolarQuant + WHT)](docs/diagrams/turboquant_algorithm.png)
+
 TurboQuant+, ICLR 2026 makalesinden (arXiv 2504.19874) PolarQuant algoritmasını [[2]](https://arxiv.org/abs/2504.19874) uygular. KV önbellek belleğini 2,5× ile 6,4× arasında neredeyse kayıpsız kaliteyle azaltır.
 
 ### Nasıl çalışır — adım adım
@@ -81,6 +83,8 @@ Asimetrik sıkıştırma için (daha yüksek K kalitesi, daha fazla V tasarrufu)
 ---
 
 ## Direk 2: LLMTuning (Bellek Sanallaştırma)
+
+![LLMTuning 3 Aşamalı Asenkron Ağırlık Sayfalama ve Bellek Hiyerarşisi](docs/diagrams/llmtuning_pipeline.png)
 
 LLMTuning, LLM'niz için bir "işletim sistemi" görevi görür. Fiziksel RAM'i, SSD'de depolanan model ağırlıkları üzerinde kayan bir pencere olarak yönetir. Sonuç: 5GB'lık bir model, kararlı durumda 2GB'dan az fiziksel RAM ile çalışabilir.
 
