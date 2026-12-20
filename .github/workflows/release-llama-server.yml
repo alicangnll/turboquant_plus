@@ -94,23 +94,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # nvcc / headers come from NVIDIA's repo; the driver stays on the user machine
-          wget -qO- https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          # Minimal CUDA 12.8 build toolchain (nvcc + headers + cublas + driver stub)
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends cuda-toolkit-12-8
-          # keep the runner disk space safe: strip docs and package caches
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 \
+            cuda-cudart-dev-12-8 \
+            libcublas-dev-12-8 \
+            cuda-driver-dev-12-8
           sudo rm -rf /var/lib/apt/lists/* /tmp/cuda-keyring.deb
-          nvcc --version
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
+          /usr/local/cuda-12.8/bin/nvcc --version
 
       - name: Install Vulkan SDK (linux-x64-vulkan)
         if: matrix.target == 'linux-x64-vulkan'
         shell: bash
         run: |
           set -euo pipefail
-          # headers + glslc for runtime shader compilation
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libvulkan-dev glslc || sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools
+          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools
           sudo rm -rf /var/lib/apt/lists/*
 
       - name: Configure and build (macOS / Linux)
@@ -167,23 +172,25 @@ jobs:
           fi
           cp llama-cpp-turboquant/LICENSE "${STAGE_DIR}/LICENSE"
 
-          if [[ "${TARGET_NAME}" == "linux-x64-cuda" ]]; then
-            # cudart/cublas are linked dynamically against the CUDA toolkit and are
-            # NOT bundled; users need the CUDA runtime (12.x) + NVIDIA driver installed
-            ldd "${STAGE_DIR}/libggml-cuda.so" | grep -E "cudart|cublas" || true
-          fi
-
-          # Relocation smoke test outside the build directory without LD/DYLD overrides
+          # Relocation smoke test outside the build directory without build-tree LD/DYLD overrides
           RELOC_DIR="$(mktemp -d)"
           cp -a "${STAGE_DIR}/." "${RELOC_DIR}/"
-          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
-            "${RELOC_DIR}/llama-server" --version
-          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
-            "${RELOC_DIR}/llama-server" --help | grep -q "turbo3"
-          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
-            "${RELOC_DIR}/llama-server" --help | grep -q -- "--no-turbo-async"
-          env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
-            "${RELOC_DIR}/llama-server" --help | grep -q -- "--lazy-mode"
+          if [[ "${TARGET_NAME}" == "linux-x64-cuda" ]]; then
+            # On CPU-only GitHub runners, provide CUDA toolkit lib64 + link stub for libcuda.so.1;
+            # libllama/libggml still resolve strictly via $ORIGIN RPATH inside RELOC_DIR.
+            CUDA_STUB_LD="/usr/local/cuda-12.8/lib64:/usr/local/cuda-12.8/targets/x86_64-linux/lib/stubs"
+            ldd "${RELOC_DIR}/llama-server" | grep -E "llama|ggml|cudart|cublas" || true
+            LD_LIBRARY_PATH="${CUDA_STUB_LD}" "${RELOC_DIR}/llama-server" --version
+            HELP_OUT="$(LD_LIBRARY_PATH="${CUDA_STUB_LD}" "${RELOC_DIR}/llama-server" --help 2>&1 || true)"
+          else
+            env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
+              "${RELOC_DIR}/llama-server" --version
+            HELP_OUT="$(env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
+              "${RELOC_DIR}/llama-server" --help 2>&1 || true)"
+          fi
+          grep -Fq "turbo3" <<<"${HELP_OUT}"
+          grep -Fq -- "--no-turbo-async" <<<"${HELP_OUT}"
+          grep -Fq -- "--lazy-mode" <<<"${HELP_OUT}"
           rm -rf "${RELOC_DIR}"
 
           mkdir -p artifacts
