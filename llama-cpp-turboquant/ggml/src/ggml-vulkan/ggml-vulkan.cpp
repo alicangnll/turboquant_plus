@@ -19035,9 +19035,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 // turbo shaders quantize 128-element WHT groups, so rows must be 128-aligned;
-                // only the f32 source is implemented (KV caches always feed f32 here)
+                // only a contiguous f32 source is implemented (KV caches always feed f32 here)
                 if (op->type == GGML_TYPE_TURBO3_0 || op->type == GGML_TYPE_TURBO4_0 || op->type == GGML_TYPE_TURBO2_0) {
-                    return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 128 == 0;
+                    return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 128 == 0 &&
+                           ggml_is_contiguous(op->src[0]);
                 }
                 switch (op->type) {
                     case GGML_TYPE_F32:
