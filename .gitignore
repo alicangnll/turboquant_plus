@@ -27,7 +27,8 @@ benchmark-results-raw/*.kld
 *.draft.md
 llama-cpp-turboquant/models/
 llama-cpp-turboquant/.cache/
-docs/
+docs/*
+!docs/diagrams/
 *.gguf
 tq_cli_config.json
 tq_cli_config_*.json
