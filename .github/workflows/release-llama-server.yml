@@ -133,8 +133,10 @@ jobs:
           # which OOMs 16 GB Linux runners when building SPIRV-Tools/shaderc or nvcc templates.
           NCPU="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
           JOBS="${NCPU}"
-          if [[ "${TARGET_NAME}" == "linux-x64-vulkan" || "${TARGET_NAME}" == "linux-x64-cuda" ]]; then
+          if [[ "${TARGET_NAME}" == "linux-x64-vulkan" ]]; then
             JOBS=2
+          elif [[ "${TARGET_NAME}" == "linux-x64-cuda" ]]; then
+            JOBS=$(( NCPU > 3 ? 3 : NCPU ))
           fi
           export CMAKE_BUILD_PARALLEL_LEVEL="${JOBS}"
           # shellcheck disable=SC2086
@@ -193,12 +195,19 @@ jobs:
           RELOC_DIR="$(mktemp -d)"
           cp -a "${STAGE_DIR}/." "${RELOC_DIR}/"
           if [[ "${TARGET_NAME}" == "linux-x64-cuda" ]]; then
-            # On CPU-only GitHub runners, provide CUDA toolkit lib64 + link stub for libcuda.so.1;
-            # libllama/libggml still resolve strictly via $ORIGIN RPATH inside RELOC_DIR.
-            CUDA_STUB_LD="/usr/local/cuda-12.8/lib64:/usr/local/cuda-12.8/targets/x86_64-linux/lib/stubs"
+            # On CPU-only GitHub runners, provide CUDA toolkit lib64 + SONAME symlinks (libcuda.so.1 / libnvidia-ml.so.1)
+            # pointing to CUDA driver stubs for --version/--help smoke test; libllama/libggml still resolve via $ORIGIN RPATH.
+            STUB_DIR="$(mktemp -d)"
+            for _stub in libcuda.so libnvidia-ml.so; do
+              if [[ -f "/usr/local/cuda-12.8/targets/x86_64-linux/lib/stubs/${_stub}" ]]; then
+                ln -sf "/usr/local/cuda-12.8/targets/x86_64-linux/lib/stubs/${_stub}" "${STUB_DIR}/${_stub}.1"
+              fi
+            done
+            CUDA_STUB_LD="/usr/local/cuda-12.8/lib64:${STUB_DIR}:/usr/local/cuda-12.8/targets/x86_64-linux/lib/stubs"
             ldd "${RELOC_DIR}/llama-server" | grep -E "llama|ggml|cudart|cublas" || true
             LD_LIBRARY_PATH="${CUDA_STUB_LD}" "${RELOC_DIR}/llama-server" --version
             HELP_OUT="$(LD_LIBRARY_PATH="${CUDA_STUB_LD}" "${RELOC_DIR}/llama-server" --help 2>&1 || true)"
+            rm -rf "${STUB_DIR}"
           else
             env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u LD_LIBRARY_PATH \
               "${RELOC_DIR}/llama-server" --version
