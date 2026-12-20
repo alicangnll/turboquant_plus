@@ -124,8 +124,17 @@ jobs:
         env:
           CMAKE_EXTRA_ARGS: ${{ matrix.cmake_args }}
           INSTALL_RPATH: ${{ matrix.rpath }}
+          TARGET_NAME: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          # Cap parallel jobs explicitly: bare --parallel passes unbounded -j to GNU Make,
+          # which OOMs 16 GB Linux runners when building SPIRV-Tools/shaderc or nvcc templates.
+          NCPU="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+          JOBS="${NCPU}"
+          if [[ "${TARGET_NAME}" == "linux-x64-vulkan" || "${TARGET_NAME}" == "linux-x64-cuda" ]]; then
+            JOBS=2
+          fi
+          export CMAKE_BUILD_PARALLEL_LEVEL="${JOBS}"
           # shellcheck disable=SC2086
           cmake -S llama-cpp-turboquant -B build \
             -DCMAKE_BUILD_TYPE=Release \
@@ -136,7 +145,11 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             ${CMAKE_EXTRA_ARGS}
-          cmake --build build --target llama-server llama-cli llama-bench --parallel
+          if [[ "${TARGET_NAME}" == "linux-x64-vulkan" ]]; then
+            # Build shaderc + vulkan-shaders-gen first to avoid overlapping heavy C++ compiles
+            cmake --build build --target vulkan-shaders-gen --parallel "${JOBS}"
+          fi
+          cmake --build build --target llama-server llama-cli llama-bench --parallel "${JOBS}"
 
       - name: Configure and build (Windows)
         if: matrix.platform == 'windows'
