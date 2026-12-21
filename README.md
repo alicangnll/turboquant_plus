@@ -188,6 +188,26 @@ Measured directly on an Apple M4 Mac mini (16 GB Unified Memory, base 256 GB NVM
 
 ![8B Baseline Benchmark Results](benchmark/benchmark_results_8b.png)
 
+### Dense-Model KV Matrix (Apple M4 16 GB, 16K context, `fa on`)
+
+Full K/V cache-type matrix measured with `llama-bench -p 16384 -n 64 -fa on` on two dense models (build `31f0635`, medians of 2 runs):
+
+| K/V Config | Bilge-9B prefill | Bilge-9B decode | Inkling-26B prefill | Inkling-26B decode | KV memory |
+|---|---:|---:|---:|---:|---|
+| `f16 / f16` (baseline) | 136.8 t/s | 19.2 t/s | 95.1 t/s | 17.1 t/s | 1.0x |
+| **`f16 K / turbo4 V`** | **146.5 t/s (+7%)** | 17.5 t/s (−9%) | 93.0 t/s (−2%) | 15.6 t/s (−9%) | **~0.5x (V)** |
+| `turbo4 K / f16 V` | 46.5 t/s (−66%) | 15.4 t/s (−20%) | 94.1 t/s (−1%) | 15.7 t/s (−8%) | ~0.5x (K) |
+| `turbo4 K / turbo4 V` | 109.8 t/s (−20%) | 16.4 t/s (−15%) | 92.2 t/s (−3%) | 14.7 t/s (−14%) | ~0.25x |
+
+![Dense-Model KV Matrix on Apple M4](benchmark/benchmark_dense_kv_matrix_m4.png)
+
+**Findings for dense models** (both models measured; decode is weight-bandwidth-bound, so KV compression moves decode only mildly):
+
+- **Recommended dense config: `--cache-type-k f16 --cache-type-v turbo4`.** Prefill stays at (Bilge-9B: above) f16 speed and the V half of the KV cache shrinks ~4x. Use it whenever the model fits but the context is long.
+- **Never put turbo on K for dense models** — K-side rotation + quantization slows the KQ product and, on qwen3-family models at long context, collapses prefill (Bilge-9B: 136.8 → 46.5 t/s). Inkling's looped-core attention tolerates it, but there is no upside.
+- `turbo4/turbo4` is for **hybrid attention models** (Qwen4-35B-A3B with QSA sparse indexer), where the KV read pattern differs; on dense models it is strictly worse than `f16/turbo4`.
+- At short context (2K) every turbo config is a wash or slower — dense decode is bound by weight bandwidth, not KV traffic. The turbo-V win shows up with long context, where KV traffic becomes a real share of the bandwidth budget.
+
 ## Quick Start
 
 ### Build

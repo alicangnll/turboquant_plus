@@ -278,6 +278,26 @@ Apple M4 Mac mini (16 GB Birleşik Bellek, baz 256 GB NVMe SSD) üzerinde `fcntl
 
 ![8B Baseline Benchmark Sonuçları](benchmark/benchmark_results_8b.png)
 
+### Dense Model KV Matrisi (Apple M4 16 GB, 16K bağlam, `fa on`)
+
+İki dense modelde tam K/V önbellek-tipi matrisi (`llama-bench -p 16384 -n 64 -fa on`, build `31f0635`, 2 çalıştırma medyanı):
+
+| K/V Yapılandırması | Bilge-9B prefill | Bilge-9B decode | Inkling-26B prefill | Inkling-26B decode | KV bellek |
+|---|---:|---:|---:|---:|---|
+| `f16 / f16` (referans) | 136,8 t/s | 19,2 t/s | 95,1 t/s | 17,1 t/s | 1,0x |
+| **`f16 K / turbo4 V`** | **146,5 t/s (+%7)** | 17,5 t/s (-%9) | 93,0 t/s (-%2) | 15,6 t/s (-%9) | **~0,5x (V)** |
+| `turbo4 K / f16 V` | 46,5 t/s (-%66) | 15,4 t/s (-%20) | 94,1 t/s (-%1) | 15,7 t/s (-%8) | ~0,5x (K) |
+| `turbo4 K / turbo4 V` | 109,8 t/s (-%20) | 16,4 t/s (-%15) | 92,2 t/s (-%3) | 14,7 t/s (-%14) | ~0,25x |
+
+![Dense Model KV Matrisi Apple M4](benchmark/benchmark_dense_kv_matrix_m4.png)
+
+**Dense modeller için bulgular** (her iki model ölçüldü; decode ağırlık-bantgenişliği-sınırlı olduğundan KV sıkıştırma decode'u yalnız hafif etkiler):
+
+- **Önerilen dense yapılandırması: `--cache-type-k f16 --cache-type-v turbo4`.** Prefill f16 hızında (Bilge-9B'de üzerinde) kalır ve KV önbelleğinin V yarısı ~4x küçülür. Model sığıyor ama bağlam uzuncuysa bunu kullanın.
+- **Dense modellerde K'ya asla turbo koymayın** — K tarafındaki rotasyon + kuantizasyon KQ çarpımını yavaşlatır ve qwen3 ailesi modellerde uzun bağlamda prefill'i çökertir (Bilge-9B: 136,8 -> 46,5 t/s). Inkling'in looped-core dikkat mimarisi tolere ediyor ama hiçbir kazanç yok.
+- `turbo4/turbo4` **hibrit dikkat modelleri** içindir (QSA sparse indexer'lı Qwen4-35B-A3B); dense modellerde `f16/turbo4`'tan kesinlikle kötüdür.
+- Kısa bağlamda (2K) tüm turbo yapılandırmaları ya başa baş ya da yavaştır — dense decode ağırlık bant genişliğine bağlıdır, KV trafiğine değil. Turbo-V kazancı, KV trafiğinin bant genişliği bütçesinde gerçek paya dönüştüğü uzun bağlamda ortaya çıkar.
+
 ## Kaynakça
 
 1. Turney, T. (2026). *TurboQuant+: Extreme-Efficiency Inference Engine for Large Language Models*. GitHub repository. [https://github.com/TheTom/turboquant_plus](https://github.com/TheTom/turboquant_plus)

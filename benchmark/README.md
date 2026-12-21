@@ -51,3 +51,19 @@ Compute Buffer (MB)       | 512.00          | 512.00
 Peak Sys Memory (MB)      | 6140.23         | 1342.11        
 ============================================================
 ```
+
+## Dense KV Matrix Charts
+
+`generate_kv_matrix_charts.py` renders the dense-model K/V cache-type matrix
+(measured with `llama-bench` on an Apple M4 16 GB, 16K context, `-fa on`) into
+`benchmark_dense_kv_matrix_m4.png`, which is embedded in the root READMEs.
+Edit the `DATA` dict at the top of the script to add models or re-measurements,
+then:
+
+```bash
+python3 benchmark/generate_kv_matrix_charts.py
+```
+
+Measured 2026-12-21, build `31f0635`, medians of 2 runs per cell
+(Bilge-9B `Q4_K_M` and Inkling-2-Mini `IQ2_M`; all four K/V combos ran clean on
+both models).
