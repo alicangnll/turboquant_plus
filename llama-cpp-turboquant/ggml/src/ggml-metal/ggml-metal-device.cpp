@@ -1953,6 +1953,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_k
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16_v(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    char base[256];
+
+    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16", ggml_type_name(op->src[2]->type));
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_blk(
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,
@@ -2058,11 +2075,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     const bool bc_mask = op->src[3] && (op->src[3]->ne[1] % 8 != 0);
 
     char type[128];
-    if (op->src[1]->type != op->src[2]->type) {
-        // asymmetric K/V (turbo x turbo or q8_0 x turbo): encode both types in the name
-        snprintf(type, sizeof(type), "k%s_v%s", ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type));
-    } else {
+    if (kv_type == GGML_TYPE_F16) {
+        // the KV was dequantized to f16 upfront (or is natively f16): use the plain f16 kernel
         snprintf(type, sizeof(type), "%s", ggml_type_name(kv_type));
+    } else {
+        const bool kv_is_turbo = (op->src[1]->type == GGML_TYPE_TURBO2_0 || op->src[1]->type == GGML_TYPE_TURBO3_0 || op->src[1]->type == GGML_TYPE_TURBO4_0) ||
+                                 (op->src[2]->type == GGML_TYPE_TURBO2_0 || op->src[2]->type == GGML_TYPE_TURBO3_0 || op->src[2]->type == GGML_TYPE_TURBO4_0);
+        if (op->src[1]->type != op->src[2]->type || kv_is_turbo) {
+            // asymmetric K/V (turbo x turbo or q8_0 x turbo): encode both types in the name
+            // turbo kernels are always instantiated as kX_vY, even for symmetric K/V
+            snprintf(type, sizeof(type), "k%s_v%s", ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type));
+        } else {
+            snprintf(type, sizeof(type), "%s", ggml_type_name(kv_type));
+        }
     }
 
     snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d",
@@ -2175,8 +2200,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
     char type[128];
-    if (op->src[1]->type != op->src[2]->type) {
+    const bool kv_is_turbo = (op->src[1]->type == GGML_TYPE_TURBO2_0 || op->src[1]->type == GGML_TYPE_TURBO3_0 || op->src[1]->type == GGML_TYPE_TURBO4_0) ||
+                             (op->src[2]->type == GGML_TYPE_TURBO2_0 || op->src[2]->type == GGML_TYPE_TURBO3_0 || op->src[2]->type == GGML_TYPE_TURBO4_0);
+    if (op->src[1]->type != op->src[2]->type || kv_is_turbo) {
         // asymmetric K/V (turbo x turbo or q8_0 x turbo): encode both types in the name
+        // turbo kernels are always instantiated as kX_vY, even for symmetric K/V
         snprintf(type, sizeof(type), "k%s_v%s", ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type));
     } else {
         snprintf(type, sizeof(type), "%s", ggml_type_name(kv_type));

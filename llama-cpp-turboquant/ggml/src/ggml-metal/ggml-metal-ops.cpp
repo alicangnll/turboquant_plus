@@ -3393,14 +3393,15 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
 
     const bool k_is_turbo = (ktype == GGML_TYPE_TURBO2_0 || ktype == GGML_TYPE_TURBO3_0 || ktype == GGML_TYPE_TURBO4_0);
     const bool v_is_turbo = (vtype == GGML_TYPE_TURBO2_0 || vtype == GGML_TYPE_TURBO3_0 || vtype == GGML_TYPE_TURBO4_0);
+    const bool k_is_f16   = (ktype == GGML_TYPE_F16);
 
-    // For turbo types: only use the vec kernel when:
+    // For turbo types: use the vec kernel when:
     //   - Both K and V are turbo (mixed tuples like turbo4+turbo3 have dedicated vec kernels)
+    //   - f16 K + turbo V (turbo4-V config keeps K in f16; dedicated kf16_vturbo* vec kernels)
     //   - batch size is small (ne01 < 20, which is always true for generation)
     //   - head size is 32-aligned
-    // Non-vec path is forced when V is turbo but K is not (no vec kernel for that combo).
-    if (v_is_turbo && !k_is_turbo) {
-        return false;  // no vec kernel for non-turbo K + turbo V
+    if (v_is_turbo && !k_is_turbo && !k_is_f16) {
+        return false;  // no vec kernel for other non-turbo K + turbo V
     }
 
     // use vec kernel if the batch size is small and if the head size is supported
@@ -3558,7 +3559,14 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
 
     const ggml_type type = op->src[1]->type;
 
+    // f16 K + quantized V (non-vec path only): the f16-KV FA kernels need V dequantized to
+    // f16 upfront. The vec kernels dequantize V inline, so they keep the f16 kv_type.
     if (!ggml_is_quantized(type)) {
+        if (!ggml_metal_op_flash_attn_ext_use_vec(op) &&
+            ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) == 0 &&
+            op->src[2]->type != type && ggml_is_quantized(op->src[2]->type)) {
+            return GGML_TYPE_F16;
+        }
         return type;
     }
 
@@ -3604,8 +3612,8 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
 static bool ggml_metal_op_flash_attn_ext_dequant_kv(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    return ggml_is_quantized(op->src[1]->type) &&
-        ggml_metal_op_flash_attn_ext_kv_type(op) == GGML_TYPE_F16;
+    return ggml_metal_op_flash_attn_ext_kv_type(op) == GGML_TYPE_F16 &&
+        (ggml_is_quantized(op->src[1]->type) || ggml_is_quantized(op->src[2]->type));
 }
 
 // size of the F16 dequantized K tensor; the dequantized V tensor follows it in the same scratch buffer
@@ -3752,8 +3760,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     const ggml_type ktype = op->src[1]->type;
-    if (!ggml_is_quantized(ktype) ||
-        ktype == GGML_TYPE_TURBO2_0 || ktype == GGML_TYPE_TURBO3_0 || ktype == GGML_TYPE_TURBO4_0) {
+    const ggml_type vtype = op->src[2]->type;
+    const bool k_quant = ggml_is_quantized(ktype) && ktype != GGML_TYPE_TURBO2_0 && ktype != GGML_TYPE_TURBO3_0 && ktype != GGML_TYPE_TURBO4_0;
+    const bool v_quant = ggml_is_quantized(vtype) && vtype != GGML_TYPE_TURBO2_0 && vtype != GGML_TYPE_TURBO3_0 && vtype != GGML_TYPE_TURBO4_0;
+    if (!k_quant && !v_quant) {
         return 0;
     }
 
@@ -3856,10 +3866,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             const bool v_is_turbo = (type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0);
             const bool k_is_q8 = (type_k == GGML_TYPE_Q8_0);
             const bool v_is_q8 = (type_v == GGML_TYPE_Q8_0);
+            const bool k_is_f16 = (type_k == GGML_TYPE_F16);
             const bool supported = (k_is_turbo && v_is_turbo) ||
                                    (k_is_q8 && v_is_turbo) ||
-                                   (k_is_turbo && v_is_q8);
-            GGML_ASSERT(supported && "asymmetric K/V types only supported for turbo and q8_0 mixed pairs");
+                                   (k_is_turbo && v_is_q8) ||
+                                   (k_is_f16 && v_is_turbo);
+            GGML_ASSERT(supported && "asymmetric K/V types only supported for turbo, q8_0 and f16-K mixed pairs");
         }
     }
 
@@ -3975,35 +3987,38 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
 
-        const int64_t nblocks1_64 = (ne10/ggml_blck_size(op->src[1]->type))*(int64_t) ne11*ne12*ne13;
-        GGML_ASSERT(nblocks1_64 <= INT32_MAX);
-        const int32_t nblocks1 = nblocks1_64;
-
         ggml_metal_buffer_id bid_v_f16 = bid_kv_f16;
         bid_v_f16.offs += ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
 
-        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(lib, op);
-        const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
+        const int nth = 256;
 
-        // K
-        ggml_metal_kargs_flash_attn_ext_kv_f16 args_k = {
-            /*.ne0    =*/ ne10,
-            /*.ne1    =*/ ne11,
-            /*.ne2    =*/ ne12,
-            /*.ne3    =*/ ne13,
-            /*.nb0    =*/ nb10,
-            /*.nb1    =*/ nb11,
-            /*.nb2    =*/ nb12,
-            /*.nb3    =*/ nb13,
-            /*.nblocks =*/ nblocks1,
-        };
+        // K (skip when K is f16: the dequant pass only handles quantized types)
+        if (ggml_is_quantized(op->src[1]->type)) {
+            const int64_t nblocks1_64 = (ne10/ggml_blck_size(op->src[1]->type))*(int64_t) ne11*ne12*ne13;
+            GGML_ASSERT(nblocks1_64 <= INT32_MAX);
+            const int32_t nblocks1 = nblocks1_64;
 
-        ggml_metal_encoder_set_pipeline(enc, pipeline0);
-        ggml_metal_encoder_set_bytes   (enc, &args_k, sizeof(args_k), 0);
-        ggml_metal_encoder_set_buffer  (enc, bid_src1,        1);
-        ggml_metal_encoder_set_buffer  (enc, bid_kv_f16, 2);
+            auto pipeline_k = ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(lib, op);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks1 + nth - 1)/nth, 1, 1, nth, 1, 1);
+            ggml_metal_kargs_flash_attn_ext_kv_f16 args_k = {
+                /*.ne0    =*/ ne10,
+                /*.ne1    =*/ ne11,
+                /*.ne2    =*/ ne12,
+                /*.ne3    =*/ ne13,
+                /*.nb0    =*/ nb10,
+                /*.nb1    =*/ nb11,
+                /*.nb2    =*/ nb12,
+                /*.nb3    =*/ nb13,
+                /*.nblocks =*/ nblocks1,
+            };
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_k);
+            ggml_metal_encoder_set_bytes   (enc, &args_k, sizeof(args_k), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1,        1);
+            ggml_metal_encoder_set_buffer  (enc, bid_kv_f16, 2);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks1 + nth - 1)/nth, 1, 1, nth, 1, 1);
+        }
 
         // V (skip when V is a view of K: the dequantized V is a view of the dequantized K)
         if (!v_is_view_of_k) {
@@ -4023,7 +4038,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.nblocks =*/ nblocks2,
             };
 
-            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            // V dequantizes with its own type's pipeline (K may be f16 while V is quantized)
+            auto pipeline_v = ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16_v(lib, op);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_v);
             ggml_metal_encoder_set_bytes   (enc, &args_v, sizeof(args_v), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src2,        1);
             ggml_metal_encoder_set_buffer  (enc, bid_v_f16,       2);
