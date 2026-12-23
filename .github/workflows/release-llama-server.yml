@@ -83,6 +83,17 @@ jobs:
             archive_name: turboquant-llama-windows-x64.zip
             platform: windows
 
+          - target: windows-x64-cuda
+            os: windows-2022
+            cmake_args: >-
+              -DGGML_CUDA=ON
+              -DGGML_NATIVE=OFF
+              -DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;120
+            rpath: ''
+            archive_name: turboquant-llama-windows-x64-cuda.zip
+            platform: windows
+            cuda: true
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -119,6 +130,22 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools
           sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Install CUDA toolkit (windows-x64-cuda)
+        if: matrix.target == 'windows-x64-cuda'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Minimal CUDA 12.8 toolkit (nvcc + cudart + cublas) via NVIDIA installer, silent
+          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_win_network.exe"
+          $exe = "$env:RUNNER_TEMP\cuda_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList @('-s', 'cuda_nvcc_12.8', 'cuda_cudart_12.8', 'cuda_profiler_api_12.8', 'cublas_12.8', 'cuda_nvrtc_12.8')
+          if ($p.ExitCode -ne 0) { throw "CUDA installer failed with exit code $($p.ExitCode)" }
+          $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          echo "CUDA_PATH=$env:CUDA_PATH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "$env:CUDA_PATH\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "$env:CUDA_PATH\bin\nvcc.exe" --version
 
       - name: Configure and build (macOS / Linux)
         if: matrix.platform != 'windows'
@@ -158,16 +185,29 @@ jobs:
       - name: Configure and build (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
+        env:
+          CMAKE_EXTRA_ARGS: ${{ matrix.cmake_args }}
+          TARGET_NAME: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $jobs = 4
+          if ($env:TARGET_NAME -eq 'windows-x64-cuda') { $jobs = 3 }
+          $env:CMAKE_BUILD_PARALLEL_LEVEL = "$jobs"
+          # Parse CMAKE_EXTRA_ARGS into an array respecting spaces
+          $extra = @()
+          if ($env:CMAKE_EXTRA_ARGS) {
+            $extra = $env:CMAKE_EXTRA_ARGS -split '\s+(?=-D)' | ForEach-Object { $_.Trim() }
+          }
+          # shellcheck disable=SC2086
           cmake -S llama-cpp-turboquant -B build `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_SHARED_LIBS=ON `
             -DGGML_NATIVE=OFF `
             -DLLAMA_OPENSSL=OFF `
             -DLLAMA_BUILD_TESTS=OFF `
-            -DLLAMA_BUILD_EXAMPLES=OFF
-          cmake --build build --config Release --target llama-server llama-cli llama-bench --parallel
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            @extra
+          cmake --build build --config Release --target llama-server llama-cli llama-bench --parallel $jobs
 
       - name: Stage, verify relocatability, and package (macOS / Linux)
         if: matrix.platform != 'windows'
@@ -226,6 +266,8 @@ jobs:
       - name: Stage, verify relocatability, and package (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
+        env:
+          TARGET_NAME: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = 'Stop'
           $binDir = if (Test-Path "build/bin/Release") { "build/bin/Release" } else { "build/bin" }
@@ -240,6 +282,16 @@ jobs:
           Copy-Item "NOTICE" "$stageDir/NOTICE"
           Copy-Item "llama-cpp-turboquant/LICENSE" "$stageDir/LICENSE-llama.cpp"
 
+          # CUDA build: bundle cudart/cublas DLLs so the zip is self-contained on machines
+          # without the CUDA toolkit installed (driver ships its own libcuda).
+          if ($env:TARGET_NAME -eq 'windows-x64-cuda') {
+            $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin"
+            foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+              $src = Join-Path $cudaBin $dll
+              if (Test-Path $src) { Copy-Item $src $stageDir/ }
+            }
+          }
+
           # Relocation smoke test in a fresh temp directory
           $relocDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tq-reloc-" + [System.Guid]::NewGuid().ToString("N"))
           Copy-Item -Recurse -Force $stageDir $relocDir
@@ -248,6 +300,11 @@ jobs:
           if (-not ($helpOut -match "turbo3")) { throw "Missing turbo3 in llama-server --help" }
           if (-not ($helpOut -match "--no-turbo-async")) { throw "Missing --no-turbo-async in llama-server --help" }
           if (-not ($helpOut -match "--lazy-mode")) { throw "Missing --lazy-mode in llama-server --help" }
+          if ($env:TARGET_NAME -eq 'windows-x64-cuda') {
+            $helpOut | Select-String -Quiet -Pattern "CUDA" | ForEach-Object { } # informational
+            $verOut = & "$relocDir/llama-server.exe" --version 2>&1 | Out-String
+            if ($verOut -notmatch "CUDA") { Write-Warning "CUDA not mentioned in --version output; verify build flags" }
+          }
           Remove-Item -Recurse -Force $relocDir
 
           New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
@@ -295,4 +352,5 @@ jobs:
             release-assets/turboquant-llama-linux-x64-cuda.tar.gz
             release-assets/turboquant-llama-linux-x64-vulkan.tar.gz
             release-assets/turboquant-llama-windows-x64.zip
+            release-assets/turboquant-llama-windows-x64-cuda.zip
             release-assets/SHA256SUMS.txt
