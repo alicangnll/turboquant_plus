@@ -137,10 +137,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           # Minimal CUDA 12.8 toolkit (nvcc + cudart + cublas) via NVIDIA installer, silent
-          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_win_network.exe"
-          $exe = "$env:RUNNER_TEMP\cuda_network.exe"
+          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
+          $exe = "$env:RUNNER_TEMP\cuda_installer.exe"
           Invoke-WebRequest -Uri $url -OutFile $exe
-          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList @('-s', 'cuda_nvcc_12.8', 'cuda_cudart_12.8', 'cuda_profiler_api_12.8', 'cublas_12.8', 'cuda_nvrtc_12.8')
+          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList @('-s', 'cuda_nvcc', 'cuda_cudart', 'cuda_profiler_api', 'cublas', 'cuda_nvrtc')
           if ($p.ExitCode -ne 0) { throw "CUDA installer failed with exit code $($p.ExitCode)" }
           $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
           echo "CUDA_PATH=$env:CUDA_PATH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -198,7 +198,7 @@ jobs:
           if ($env:CMAKE_EXTRA_ARGS) {
             $extra = $env:CMAKE_EXTRA_ARGS -split '\s+(?=-D)' | ForEach-Object { $_.Trim() }
           }
-          # shellcheck disable=SC2086
+          Write-Host "cmake extra args: $extra"
           cmake -S llama-cpp-turboquant -B build `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_SHARED_LIBS=ON `
@@ -207,7 +207,9 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF `
             -DLLAMA_BUILD_EXAMPLES=OFF `
             @extra
-          cmake --build build --config Release --target llama-server llama-cli llama-bench --parallel $jobs
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with $LASTEXITCODE" }
+          cmake --build build --config Release --target llama-server llama-cli llama-bench --parallel "$jobs"
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed with $LASTEXITCODE" }
 
       - name: Stage, verify relocatability, and package (macOS / Linux)
         if: matrix.platform != 'windows'
