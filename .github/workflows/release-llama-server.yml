@@ -136,12 +136,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Minimal CUDA 12.8 toolkit (nvcc + cudart + cublas) via NVIDIA installer, silent
-          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
-          $exe = "$env:RUNNER_TEMP\cuda_installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile $exe
-          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList @('-s', 'cuda_nvcc', 'cuda_cudart', 'cuda_profiler_api', 'cublas', 'cuda_nvrtc')
-          if ($p.ExitCode -ne 0) { throw "CUDA installer failed with exit code $($p.ExitCode)" }
+          # NVIDIA's silent installer fails on runners with 0xe0e00019; Chocolatey handles
+          # the same 12.8.0 toolkit reliably. The choco package wraps the official installer.
+          choco install cuda --version=12.8.0.571 --no-progress -y --timeout 900
+          if ($LASTEXITCODE -ne 0) { throw "choco cuda install failed with $LASTEXITCODE" }
           $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
           echo "CUDA_PATH=$env:CUDA_PATH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           echo "$env:CUDA_PATH\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8

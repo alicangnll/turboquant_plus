@@ -6,22 +6,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Run CUDA installer (verbose)
+      - name: Reproduce plain windows-x64 configure
         shell: pwsh
+        env:
+          CMAKE_EXTRA_ARGS: "-DGGML_NATIVE=OFF"
         run: |
           $ErrorActionPreference = 'Continue'
-          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
-          $exe = "$env:RUNNER_TEMP\cuda_installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile $exe
-          Write-Host "downloaded: $((Get-Item $exe).Length) bytes"
-          $log = "$env:RUNNER_TEMP\cuda_install.log"
-          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList @('-s', 'cuda_nvcc', 'cuda_cudart', 'cuda_profiler_api', 'cublas', 'cuda_nvrtc', '-log', "$log", '-loglevel', 'trace')
-          Write-Host "installer exit code: $($p.ExitCode)"
-          if (Test-Path $log) {
-            Get-Content $log -Tail 60 | Write-Host
-          } else {
-            Write-Host "no log file produced"
-          }
-          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin"
-          Write-Host "nvcc exists: $(Test-Path "$cudaBin\nvcc.exe")"
-          if (Test-Path "$cudaBin\nvcc.exe") { & "$cudaBin\nvcc.exe" --version }
+          $extra = $env:CMAKE_EXTRA_ARGS -split '\s+(?=-D)' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
+          Write-Host "extra=[$($extra -join ' ')] count=$($extra.Count)"
+          cmake -S llama-cpp-turboquant -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_NATIVE=OFF `
+            -DLLAMA_OPENSSL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            @extra
+          Write-Host "configure exit: $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmake --build build --config Release --target llama-server --parallel 4
+          Write-Host "build exit: $LASTEXITCODE"
