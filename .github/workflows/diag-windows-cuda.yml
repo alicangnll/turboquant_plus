@@ -6,23 +6,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Reproduce plain windows-x64 configure
+      - name: Single-line cmake configure (plain)
         shell: pwsh
-        env:
-          CMAKE_EXTRA_ARGS: "-DGGML_NATIVE=OFF"
         run: |
           $ErrorActionPreference = 'Continue'
-          $extra = $env:CMAKE_EXTRA_ARGS -split '\s+(?=-D)' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
-          Write-Host "extra=[$($extra -join ' ')] count=$($extra.Count)"
-          cmake -S llama-cpp-turboquant -B build `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DBUILD_SHARED_LIBS=ON `
-            -DGGML_NATIVE=OFF `
-            -DLLAMA_OPENSSL=OFF `
-            -DLLAMA_BUILD_TESTS=OFF `
-            -DLLAMA_BUILD_EXAMPLES=OFF `
-            @extra
+          $args1 = @('-S','llama-cpp-turboquant','-B','build','-DCMAKE_BUILD_TYPE=Release','-DBUILD_SHARED_LIBS=ON','-DGGML_NATIVE=OFF','-DLLAMA_OPENSSL=OFF','-DLLAMA_BUILD_TESTS=OFF','-DLLAMA_BUILD_EXAMPLES=OFF')
+          & cmake @args1
           Write-Host "configure exit: $LASTEXITCODE"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          cmake --build build --config Release --target llama-server --parallel 4
-          Write-Host "build exit: $LASTEXITCODE"
