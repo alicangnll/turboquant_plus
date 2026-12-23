@@ -1,0 +1,23 @@
+name: Diag Windows CUDA
+on: workflow_dispatch
+jobs:
+  diag:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Show pwsh and cmake versions
+        shell: pwsh
+        run: |
+          $PSVersionTable.PSVersion
+          cmake --version | Select-Object -First 1
+      - name: Reproduce matrix env and splat
+        shell: pwsh
+        env:
+          CMAKE_EXTRA_ARGS: "-DGGML_CUDA=ON -DGGML_NATIVE=OFF -DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;120"
+        run: |
+          $extra = $env:CMAKE_EXTRA_ARGS -split '\s+(?=-D)' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
+          Write-Host "count=$($extra.Count)"
+          foreach ($x in $extra) { Write-Host "item=[$x]" }
+          cmake -S llama-cpp-turboquant -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF @extra
+          Write-Host "cmake configure exit: $LASTEXITCODE"
