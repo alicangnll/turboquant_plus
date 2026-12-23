@@ -193,12 +193,12 @@ jobs:
           $jobs = 4
           if ($env:TARGET_NAME -eq 'windows-x64-cuda') { $jobs = 3 }
           $env:CMAKE_BUILD_PARALLEL_LEVEL = "$jobs"
-          # Parse CMAKE_EXTRA_ARGS into an array respecting spaces
+          # Parse CMAKE_EXTRA_ARGS into an array respecting spaces; drop empty items
           $extra = @()
           if ($env:CMAKE_EXTRA_ARGS) {
-            $extra = $env:CMAKE_EXTRA_ARGS -split '\s+(?=-D)' | ForEach-Object { $_.Trim() }
+            $extra = $env:CMAKE_EXTRA_ARGS -split '\s+(?=-D)' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
           }
-          Write-Host "cmake extra args: $extra"
+          Write-Host "cmake extra args: [$($extra -join ' ')]"
           cmake -S llama-cpp-turboquant -B build `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_SHARED_LIBS=ON `
