@@ -191,22 +191,24 @@ jobs:
           $jobs = 4
           if ($env:TARGET_NAME -eq 'windows-x64-cuda') { $jobs = 3 }
           $env:CMAKE_BUILD_PARALLEL_LEVEL = "$jobs"
-          # Parse CMAKE_EXTRA_ARGS into an array respecting spaces; drop empty items
+          # Parse CMAKE_EXTRA_ARGS into an array respecting spaces; drop empty items.
+          # Single-line invocation with array splatting: backtick line continuation plus
+          # @splat produced "CMake Error: Unknown argument -" on windows-2022 pwsh.
           $extra = @()
           if ($env:CMAKE_EXTRA_ARGS) {
             $extra = $env:CMAKE_EXTRA_ARGS -split '\s+(?=-D)' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
           }
           Write-Host "cmake extra args: [$($extra -join ' ')]"
-          cmake -S llama-cpp-turboquant -B build `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DBUILD_SHARED_LIBS=ON `
-            -DGGML_NATIVE=OFF `
-            -DLLAMA_OPENSSL=OFF `
-            -DLLAMA_BUILD_TESTS=OFF `
-            -DLLAMA_BUILD_EXAMPLES=OFF `
-            @extra
+          $cfg = @('-S','llama-cpp-turboquant','-B','build',
+                   '-DCMAKE_BUILD_TYPE=Release',
+                   '-DBUILD_SHARED_LIBS=ON',
+                   '-DGGML_NATIVE=OFF',
+                   '-DLLAMA_OPENSSL=OFF',
+                   '-DLLAMA_BUILD_TESTS=OFF',
+                   '-DLLAMA_BUILD_EXAMPLES=OFF') + $extra
+          & cmake @cfg
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with $LASTEXITCODE" }
-          cmake --build build --config Release --target llama-server llama-cli llama-bench --parallel "$jobs"
+          & cmake --build build --config Release --target llama-server llama-cli llama-bench --parallel "$jobs"
           if ($LASTEXITCODE -ne 0) { throw "cmake build failed with $LASTEXITCODE" }
 
       - name: Stage, verify relocatability, and package (macOS / Linux)
