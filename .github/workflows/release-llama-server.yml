@@ -140,10 +140,23 @@ jobs:
           # the same 12.8.0 toolkit reliably. The choco package wraps the official installer.
           choco install cuda --version=12.8.0.571 --no-progress -y --timeout 900
           if ($LASTEXITCODE -ne 0) { throw "choco cuda install failed with $LASTEXITCODE" }
-          $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
-          echo "CUDA_PATH=$env:CUDA_PATH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          echo "$env:CUDA_PATH\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          & "$env:CUDA_PATH\bin\nvcc.exe" --version
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe missing after choco install" }
+          # VS BuildCustomizations CUDA 12.8.targets resolve the toolkit via registry
+          # (CUDA_PATH_v12_8) and machine CUDA_PATH; without them MSBuild fails with
+          # "The CUDA Toolkit v12.8 directory '' does not exist". Persist both.
+          $env:CUDA_PATH = $cudaPath
+          [Environment]::SetEnvironmentVariable("CUDA_PATH", $cudaPath, "Machine")
+          [Environment]::SetEnvironmentVariable("CUDA_PATH_V12_8", $cudaPath, "Machine")
+          $reg = "HKLM:\SOFTWARE\NVIDIA Corporation\Global\CUDA"
+          New-Item -Path $reg -Force | Out-Null
+          New-ItemProperty -Path $reg -Name "InstallPath" -Value $cudaPath -PropertyType String -Force | Out-Null
+          $reg12 = "HKLM:\SOFTWARE\NVIDIA Corporation\Global\CUDA\v12.8"
+          New-Item -Path $reg12 -Force | Out-Null
+          New-ItemProperty -Path $reg12 -Name "InstallPath" -Value $cudaPath -PropertyType String -Force | Out-Null
+          echo "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "$cudaPath\bin\nvcc.exe" --version
 
       - name: Configure and build (macOS / Linux)
         if: matrix.platform != 'windows'
