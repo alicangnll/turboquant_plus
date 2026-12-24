@@ -97,7 +97,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -209,6 +209,7 @@ jobs:
             -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_INSTALL_RPATH="${INSTALL_RPATH}" \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_CCACHE=OFF \
             -DLLAMA_OPENSSL=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
@@ -241,6 +242,7 @@ jobs:
                    '-DCMAKE_BUILD_TYPE=Release',
                    '-DBUILD_SHARED_LIBS=ON',
                    '-DGGML_NATIVE=OFF',
+                   '-DGGML_CCACHE=OFF',
                    '-DLLAMA_OPENSSL=OFF',
                    '-DLLAMA_BUILD_TESTS=OFF',
                    '-DLLAMA_BUILD_EXAMPLES=OFF') + $extra
@@ -260,6 +262,7 @@ jobs:
             -DBUILD_SHARED_LIBS=ON ^
             -DGGML_BACKEND_DL=ON ^
             -DGGML_NATIVE=OFF ^
+            -DGGML_CCACHE=OFF ^
             -DGGML_CUDA=ON ^
             -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
             -DCMAKE_CUDA_ARCHITECTURES="%CUDA_ARCHS%" ^
@@ -378,7 +381,7 @@ jobs:
           Get-Item "artifacts/${{ matrix.archive_name }}" | Format-List Name, Length
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: turboquant-llama-${{ matrix.target }}
           path: artifacts/${{ matrix.archive_name }}
@@ -393,7 +396,7 @@ jobs:
       contents: write
     steps:
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true

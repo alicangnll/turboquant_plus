@@ -9,9 +9,15 @@ llama_add_compile_flags()
 # Build info header
 
 if(EXISTS "${PROJECT_SOURCE_DIR}/.git")
+    set(GIT_ROOT "${PROJECT_SOURCE_DIR}")
     set(GIT_DIR "${PROJECT_SOURCE_DIR}/.git")
+elseif(EXISTS "${PROJECT_SOURCE_DIR}/../.git")
+    set(GIT_ROOT "${PROJECT_SOURCE_DIR}/..")
+    set(GIT_DIR "${PROJECT_SOURCE_DIR}/../.git")
+endif()
 
-    # Is git submodule
+if(DEFINED GIT_DIR)
+    # Is git submodule or worktree
     if(NOT IS_DIRECTORY "${GIT_DIR}")
         file(READ ${GIT_DIR} REAL_GIT_DIR_LINK)
         string(REGEX REPLACE "gitdir: (.*)\n$" "\\1" REAL_GIT_DIR ${REAL_GIT_DIR_LINK})
@@ -19,7 +25,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/.git")
         if (SLASH_POS EQUAL 0)
             set(GIT_DIR "${REAL_GIT_DIR}")
         else()
-            set(GIT_DIR "${PROJECT_SOURCE_DIR}/${REAL_GIT_DIR}")
+            set(GIT_DIR "${GIT_ROOT}/${REAL_GIT_DIR}")
         endif()
     endif()
 
