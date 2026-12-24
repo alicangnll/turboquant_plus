@@ -85,10 +85,11 @@ jobs:
 
           - target: windows-x64-cuda
             os: windows-2022
+            cuda_archs: '75-real;80-real;86-real;89-real;120'
             cmake_args: >-
               -DGGML_CUDA=ON
+              -DGGML_BACKEND_DL=ON
               -DGGML_NATIVE=OFF
-              -DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;120
             rpath: ''
             archive_name: turboquant-llama-windows-x64-cuda.zip
             platform: windows
@@ -136,26 +137,51 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # NVIDIA's silent installer fails on runners with 0xe0e00019; Chocolatey handles
-          # the same 12.8.0 toolkit reliably. The choco package wraps the official installer.
-          choco install cuda --version=12.8.0.571 --no-progress -y --timeout 900
-          if ($LASTEXITCODE -ne 0) { throw "choco cuda install failed with $LASTEXITCODE" }
           $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
-          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe missing after choco install" }
-          # VS BuildCustomizations CUDA 12.8.targets resolve the toolkit via registry
-          # (CUDA_PATH_v12_8) and machine CUDA_PATH; without them MSBuild fails with
-          # "The CUDA Toolkit v12.8 directory '' does not exist". Persist both.
-          $env:CUDA_PATH = $cudaPath
-          [Environment]::SetEnvironmentVariable("CUDA_PATH", $cudaPath, "Machine")
-          [Environment]::SetEnvironmentVariable("CUDA_PATH_V12_8", $cudaPath, "Machine")
-          $reg = "HKLM:\SOFTWARE\NVIDIA Corporation\Global\CUDA"
-          New-Item -Path $reg -Force | Out-Null
-          New-ItemProperty -Path $reg -Name "InstallPath" -Value $cudaPath -PropertyType String -Force | Out-Null
-          $reg12 = "HKLM:\SOFTWARE\NVIDIA Corporation\Global\CUDA\v12.8"
-          New-Item -Path $reg12 -Force | Out-Null
-          New-ItemProperty -Path $reg12 -Name "InstallPath" -Value $cudaPath -PropertyType String -Force | Out-Null
-          echo "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          echo "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $tmpDir = Join-Path $env:RUNNER_TEMP "cuda-redist-12.8"
+          New-Item -ItemType Directory -Force -Path $cudaPath, $tmpDir | Out-Null
+
+          # Download minimal official NVIDIA CUDA 12.8.0 redist archives (same pattern as
+          # upstream llama.cpp windows-setup-cuda; avoids 3.15 GB installer + 8-min choco unpack).
+          $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $archives = @(
+            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.57-archive.zip",
+            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.8.61-archive.zip",
+            "libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.3.14-archive.zip",
+            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.55-archive.zip",
+            "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.8.55-archive.zip",
+            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.8.55-archive.zip",
+            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.8.55-archive.zip"
+          )
+
+          foreach ($rel in $archives) {
+            $zipName = Split-Path -Leaf $rel
+            $zipPath = Join-Path $tmpDir $zipName
+            Write-Host "Downloading $zipName..."
+            & curl.exe -fsSL --retry 3 --retry-delay 5 "$baseUrl/$rel" -o $zipPath
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $rel (exit $LASTEXITCODE)" }
+            & tar.exe -xf $zipPath -C $cudaPath --strip-components=1
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $zipName (exit $LASTEXITCODE)" }
+            Remove-Item -Force $zipPath
+          }
+          Remove-Item -Recurse -Force $tmpDir
+
+          foreach ($req in @("bin\nvcc.exe", "bin\cudart64_12.dll", "bin\cublas64_12.dll", "bin\cublasLt64_12.dll", "include\cub\cub.cuh")) {
+            if (-not (Test-Path (Join-Path $cudaPath $req))) {
+              throw "Expected CUDA file missing after extract: $req"
+            }
+          }
+
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install ninja failed with $LASTEXITCODE" }
+          }
+
+          # Export CUDA env vars via GITHUB_ENV so subsequent steps inherit them.
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDAToolkit_ROOT=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           & "$cudaPath\bin\nvcc.exe" --version
 
       - name: Configure and build (macOS / Linux)
@@ -194,7 +220,7 @@ jobs:
           cmake --build build --target llama-server llama-cli llama-bench --parallel "${JOBS}"
 
       - name: Configure and build (Windows)
-        if: matrix.platform == 'windows'
+        if: matrix.platform == 'windows' && matrix.target != 'windows-x64-cuda'
         shell: pwsh
         env:
           CMAKE_EXTRA_ARGS: ${{ matrix.cmake_args }}
@@ -202,7 +228,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $jobs = 4
-          if ($env:TARGET_NAME -eq 'windows-x64-cuda') { $jobs = 3 }
           $env:CMAKE_BUILD_PARALLEL_LEVEL = "$jobs"
           # Parse CMAKE_EXTRA_ARGS into an array respecting spaces; drop empty items.
           # Single-line invocation with array splatting: backtick line continuation plus
@@ -223,6 +248,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with $LASTEXITCODE" }
           & cmake --build build --config Release --target llama-server llama-cli llama-bench --parallel "$jobs"
           if ($LASTEXITCODE -ne 0) { throw "cmake build failed with $LASTEXITCODE" }
+
+      - name: Configure and build (Windows CUDA)
+        if: matrix.target == 'windows-x64-cuda'
+        shell: cmd
+        env:
+          CUDA_ARCHS: ${{ matrix.cuda_archs }}
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake -S llama-cpp-turboquant -B build -G "Ninja Multi-Config" ^
+            -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CUDA=ON ^
+            -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
+            -DCMAKE_CUDA_ARCHITECTURES="%CUDA_ARCHS%" ^
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" ^
+            -DLLAMA_OPENSSL=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF || exit /b 1
+          cmake --build build --config Release --target llama-server llama-cli llama-bench -j 3 || exit /b 1
 
       - name: Stage, verify relocatability, and package (macOS / Linux)
         if: matrix.platform != 'windows'
@@ -298,28 +343,34 @@ jobs:
           Copy-Item "llama-cpp-turboquant/LICENSE" "$stageDir/LICENSE-llama.cpp"
 
           # CUDA build: bundle cudart/cublas DLLs so the zip is self-contained on machines
-          # without the CUDA toolkit installed (driver ships its own libcuda).
+          # without the CUDA toolkit installed (driver ships its own nvcuda.dll).
           if ($env:TARGET_NAME -eq 'windows-x64-cuda') {
-            $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin"
+            if (-not (Test-Path "$stageDir/ggml-cuda.dll")) {
+              throw "Missing ggml-cuda.dll in staged Windows CUDA package"
+            }
+            $cudaBin = Join-Path $env:CUDA_PATH "bin"
             foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
               $src = Join-Path $cudaBin $dll
-              if (Test-Path $src) { Copy-Item $src $stageDir/ }
+              if (-not (Test-Path $src)) { throw "Missing required CUDA runtime DLL: $src" }
+              Copy-Item $src $stageDir/
             }
           }
 
           # Relocation smoke test in a fresh temp directory
           $relocDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tq-reloc-" + [System.Guid]::NewGuid().ToString("N"))
           Copy-Item -Recurse -Force $stageDir $relocDir
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
           & "$relocDir/llama-server.exe" --version
-          $helpOut = & "$relocDir/llama-server.exe" --help
+          $verExit = $LASTEXITCODE
+          $helpOut = (& "$relocDir/llama-server.exe" --help 2>&1) | Out-String
+          $helpExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          if ($verExit -ne 0) { throw "llama-server.exe --version failed with $verExit" }
+          if ($helpExit -ne 0) { throw "llama-server.exe --help failed with $helpExit" }
           if (-not ($helpOut -match "turbo3")) { throw "Missing turbo3 in llama-server --help" }
           if (-not ($helpOut -match "--no-turbo-async")) { throw "Missing --no-turbo-async in llama-server --help" }
           if (-not ($helpOut -match "--lazy-mode")) { throw "Missing --lazy-mode in llama-server --help" }
-          if ($env:TARGET_NAME -eq 'windows-x64-cuda') {
-            $helpOut | Select-String -Quiet -Pattern "CUDA" | ForEach-Object { } # informational
-            $verOut = & "$relocDir/llama-server.exe" --version 2>&1 | Out-String
-            if ($verOut -notmatch "CUDA") { Write-Warning "CUDA not mentioned in --version output; verify build flags" }
-          }
           Remove-Item -Recurse -Force $relocDir
 
           New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
