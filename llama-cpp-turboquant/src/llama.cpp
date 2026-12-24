@@ -334,7 +334,11 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             if (tqr_addr) {
                 LLAMA_LOG_INFO("%s: [TURBO] Found TQR file %s (size: %zu). Enabling Zero-Allocation Hijacking.\n",
                                __func__, tqr_path.c_str(), tqr_size);
-                ggml_cpu_repack_register_tqr(tqr_addr, tqr_size);
+                auto * cpu_reg = ggml_backend_reg_by_name("CPU");
+                auto * register_tqr_fn = cpu_reg ? (decltype(ggml_cpu_repack_register_tqr) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_cpu_repack_register_tqr") : nullptr;
+                if (register_tqr_fn) {
+                    register_tqr_fn(tqr_addr, tqr_size);
+                }
                 model_ptr->tqr_addr = tqr_addr;
                 model_ptr->tqr_size = tqr_size;
                 model_ptr->tqr_mapping_path = tqr_path;

@@ -796,6 +796,20 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
         return (void *)ggml_backend_cpu_set_threadpool;
     }
 
+    // TQR (TurboQuant Repack) Hijacking API
+    if (strcmp(name, "ggml_cpu_repack_register_tqr") == 0) {
+        return (void *)ggml_cpu_repack_register_tqr;
+    }
+    if (strcmp(name, "ggml_cpu_repack_unregister_tqr") == 0) {
+        return (void *)ggml_cpu_repack_unregister_tqr;
+    }
+    if (strcmp(name, "ggml_cpu_repack_is_hijacked") == 0) {
+        return (void *)ggml_cpu_repack_is_hijacked;
+    }
+    if (strcmp(name, "ggml_cpu_repack_get_tqr_addr") == 0) {
+        return (void *)ggml_cpu_repack_get_tqr_addr;
+    }
+
     return NULL;
 
     GGML_UNUSED(reg);

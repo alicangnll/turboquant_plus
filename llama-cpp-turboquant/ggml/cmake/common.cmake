@@ -99,29 +99,31 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
     endif()
     list(REMOVE_DUPLICATES FA_COMBINATIONS)
 
+    # TurboQuant KV cache vec kernels are always compiled (small binary footprint)
+    set(TURBO_FA_COMBINATIONS
+        turbo2_0-turbo2_0 turbo2_0-turbo3_0 turbo2_0-turbo4_0 turbo2_0-q8_0
+        turbo3_0-turbo3_0 turbo3_0-turbo2_0 turbo3_0-turbo4_0 turbo3_0-q8_0
+        turbo4_0-turbo4_0 turbo4_0-turbo2_0 turbo4_0-turbo3_0 turbo4_0-q8_0
+        q8_0-turbo2_0 q8_0-turbo3_0 q8_0-turbo4_0)
+
     string(REPLACE ";" "," FA_QUANTS_DEFINE "${FA_QUANTS}")
     set_property(SOURCE "${DIR}/ggml-cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS GGML_CUDA_FA_QUANTS="${FA_QUANTS_DEFINE}")
     foreach (TYPE_V IN LISTS FA_TYPES)
         foreach (TYPE_K IN LISTS FA_TYPES)
-            if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
-                set(COMPILED 1)
-            else()
-                set(COMPILED 0)
-            endif()
             string(TOUPPER "GGML_CUDA_FA_${TYPE_K}_${TYPE_V}" COMBINATION_DEF)
-            set_property(SOURCE "${DIR}/fattn.cu" "${DIR}/fattn-tile.cu" APPEND PROPERTY COMPILE_DEFINITIONS ${COMBINATION_DEF}=${COMPILED})
+            if ("${TYPE_K}-${TYPE_V}" IN_LIST FA_COMBINATIONS)
+                set(COMPILED_FATTN 1)
+                set(COMPILED_TILE  1)
+            elseif ("${TYPE_K}-${TYPE_V}" IN_LIST TURBO_FA_COMBINATIONS)
+                set(COMPILED_FATTN 1)
+                set(COMPILED_TILE  0)
+            else()
+                set(COMPILED_FATTN 0)
+                set(COMPILED_TILE  0)
+            endif()
+            set_property(SOURCE "${DIR}/fattn.cu"      APPEND PROPERTY COMPILE_DEFINITIONS ${COMBINATION_DEF}=${COMPILED_FATTN})
+            set_property(SOURCE "${DIR}/fattn-tile.cu" APPEND PROPERTY COMPILE_DEFINITIONS ${COMBINATION_DEF}=${COMPILED_TILE})
         endforeach()
-    endforeach()
-
-    # TurboQuant KV cache vec kernels are always compiled (small binary footprint)
-    foreach (COMBINATION IN ITEMS
-            turbo2_0-turbo2_0 turbo2_0-turbo3_0 turbo2_0-turbo4_0 turbo2_0-q8_0
-            turbo3_0-turbo3_0 turbo3_0-turbo2_0 turbo3_0-turbo4_0 turbo3_0-q8_0
-            turbo4_0-turbo4_0 turbo4_0-turbo2_0 turbo4_0-turbo3_0 turbo4_0-q8_0
-            q8_0-turbo2_0 q8_0-turbo3_0 q8_0-turbo4_0)
-        string(TOUPPER "GGML_CUDA_FA_${COMBINATION}" COMBINATION_DEF)
-        string(REPLACE "-" "_" COMBINATION_DEF "${COMBINATION_DEF}")
-        set_property(SOURCE "${DIR}/fattn.cu" APPEND PROPERTY COMPILE_DEFINITIONS ${COMBINATION_DEF}=1)
     endforeach()
 
     message(STATUS "FlashAttention K-V type combinations: ${FA_COMBINATIONS}")
@@ -142,16 +144,14 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
     endforeach()
 
     # TurboQuant vec kernel instances are always compiled
-    foreach (COMBINATION IN ITEMS
-            turbo2_0-turbo2_0 turbo2_0-turbo3_0 turbo2_0-turbo4_0 turbo2_0-q8_0
-            turbo3_0-turbo3_0 turbo3_0-turbo2_0 turbo3_0-turbo4_0 turbo3_0-q8_0
-            turbo4_0-turbo4_0 turbo4_0-turbo2_0 turbo4_0-turbo3_0 turbo4_0-q8_0
-            q8_0-turbo2_0 q8_0-turbo3_0 q8_0-turbo4_0)
-        set(SRC "${DIR}/template-instances/fattn-vec-instance-${COMBINATION}.cu")
-        if (NOT EXISTS "${SRC}")
-            message(FATAL_ERROR "FlashAttention template instance \"${SRC}\" does not exist")
+    foreach (COMBINATION IN LISTS TURBO_FA_COMBINATIONS)
+        if (NOT COMBINATION IN_LIST FA_COMBINATIONS)
+            set(SRC "${DIR}/template-instances/fattn-vec-instance-${COMBINATION}.cu")
+            if (NOT EXISTS "${SRC}")
+                message(FATAL_ERROR "FlashAttention template instance \"${SRC}\" does not exist")
+            endif()
+            list(APPEND SRCS "${SRC}")
         endif()
-        list(APPEND SRCS "${SRC}")
     endforeach()
 
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)

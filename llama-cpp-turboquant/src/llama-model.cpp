@@ -1598,7 +1598,11 @@ llama_model::~llama_model() {
 #if !defined(_WIN32)
     if (tqr_addr) {
         munmap(tqr_addr, tqr_size);
-        ggml_cpu_repack_unregister_tqr();
+        auto * cpu_reg = ggml_backend_reg_by_name("CPU");
+        auto * unregister_tqr_fn = cpu_reg ? (decltype(ggml_cpu_repack_unregister_tqr) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_cpu_repack_unregister_tqr") : nullptr;
+        if (unregister_tqr_fn) {
+            unregister_tqr_fn();
+        }
     }
 
     if (!tqr_mapping_path.empty()) {

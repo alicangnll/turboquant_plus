@@ -557,7 +557,9 @@ llama_tuning_session::llama_tuning_session(const struct llama_context & ctx) : c
         }
     }
 
-    if (ggml_cpu_repack_is_hijacked()) {
+    auto * cpu_reg = ggml_backend_reg_by_name("CPU");
+    auto * is_hijacked_fn = cpu_reg ? (decltype(ggml_cpu_repack_is_hijacked) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_cpu_repack_is_hijacked") : nullptr;
+    if (is_hijacked_fn && is_hijacked_fn()) {
         LLAMA_LOG_INFO("%s: [TURBO] Zero-Allocation Hijacking active. Using pre-mapped weights from SSD.\n", __func__);
     } else {
         // [TURBO 2.1] Auto-Zero Spike Initialization
