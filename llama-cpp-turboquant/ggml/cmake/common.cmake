@@ -104,7 +104,8 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         turbo2_0-turbo2_0 turbo2_0-turbo3_0 turbo2_0-turbo4_0 turbo2_0-q8_0
         turbo3_0-turbo3_0 turbo3_0-turbo2_0 turbo3_0-turbo4_0 turbo3_0-q8_0
         turbo4_0-turbo4_0 turbo4_0-turbo2_0 turbo4_0-turbo3_0 turbo4_0-q8_0
-        q8_0-turbo2_0 q8_0-turbo3_0 q8_0-turbo4_0)
+        q8_0-turbo2_0 q8_0-turbo3_0 q8_0-turbo4_0
+        f16-turbo2_0 f16-turbo3_0 f16-turbo4_0)
 
     string(REPLACE ";" "," FA_QUANTS_DEFINE "${FA_QUANTS}")
     set_property(SOURCE "${DIR}/ggml-cuda.cu" APPEND PROPERTY COMPILE_DEFINITIONS GGML_CUDA_FA_QUANTS="${FA_QUANTS_DEFINE}")

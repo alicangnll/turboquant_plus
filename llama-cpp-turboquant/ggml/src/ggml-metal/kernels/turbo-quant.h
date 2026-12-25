@@ -206,19 +206,18 @@ void dequantize_turbo2_0(device const block_turbo2_0 * xb, short il, thread type
     reg = (type4x4) res;
 }
 
-// Vec: 4 elements per call (il ∈ {0..7}), returns type4
+// Vec: 4 elements per call (il ∈ {0..7}), pure half4 arithmetic + single byte load
 template <typename type4>
 void dequantize_turbo2_0_t4(device const block_turbo2_0 * xb, short il, thread type4 & reg) {
-    const float norm_b = float(xb->norm);
-    const int off = il * 4;
+    const half norm_h = xb->norm;
+    const uint8_t qb = xb->qs[il];
 
-    // Simplest possible centroid-only dequant (Natural Space)
-    reg = type4(
-        float(turbo_centroids_2bit_h[(xb->qs[off/4] >> ((off%4)*2)) & 0x03]),
-        float(turbo_centroids_2bit_h[(xb->qs[(off+1)/4] >> (((off+1)%4)*2)) & 0x03]),
-        float(turbo_centroids_2bit_h[(xb->qs[(off+2)/4] >> (((off+2)%4)*2)) & 0x03]),
-        float(turbo_centroids_2bit_h[(xb->qs[(off+3)/4] >> (((off+3)%4)*2)) & 0x03])
-    ) * norm_b;
+    reg = type4(half4(
+        turbo_centroids_2bit_h[(qb     ) & 0x03],
+        turbo_centroids_2bit_h[(qb >> 2) & 0x03],
+        turbo_centroids_2bit_h[(qb >> 4) & 0x03],
+        turbo_centroids_2bit_h[(qb >> 6)       ]
+    ) * norm_h);
 }
 
 template <typename type4>
@@ -264,19 +263,19 @@ void dequantize_turbo3_0(device const block_turbo3_0 * xb, short il, thread type
     reg = (type4x4) res;
 }
 
-// Vec: 4 elements per call (il ∈ {0..7}), returns type4
+// Vec: 4 elements per call (il ∈ {0..7}), pure half4 arithmetic + single qs/signs byte load
 template <typename type4>
 void dequantize_turbo3_0_t4(device const block_turbo3_0 * xb, short il, thread type4 & reg) {
-    const float norm_b = float(xb->norm);
-    const int off = il * 4;
-    float4 res;
-    for (int i = 0; i < 4; i++) {
-        const int j = off + i;
-        const uint8_t q0 = (xb->qs[j/4] >> ((j%4)*2)) & 0x3;
-        const uint8_t s0 = (xb->signs[j/8] >> (j%8)) & 0x1;
-        res[i] = float(turbo_centroids_3bit_h[q0 | (s0 << 2)]);
-    }
-    reg = type4(res * norm_b);
+    const half norm_h = xb->norm;
+    const uint8_t qb = xb->qs[il];
+    const uint8_t sb = xb->signs[il >> 1] >> ((il & 1) * 4);
+
+    reg = type4(half4(
+        turbo_centroids_3bit_h[((qb     ) & 0x3) | ((sb & 0x1) << 2)],
+        turbo_centroids_3bit_h[((qb >> 2) & 0x3) | ((sb & 0x2) << 1)],
+        turbo_centroids_3bit_h[((qb >> 4) & 0x3) | ((sb & 0x4)     )],
+        turbo_centroids_3bit_h[((qb >> 6)      ) | ((sb & 0x8) >> 1)]
+    ) * norm_h);
 }
 
 // K-cache variant: same as _t4 (K is stored in WHT-rotated space, Q is rotated in graph)
@@ -325,16 +324,15 @@ void dequantize_turbo4_0(device const block_turbo4_0 * xb, short il, thread type
 
 template <typename type4>
 void dequantize_turbo4_0_t4(device const block_turbo4_0 * xb, short il, thread type4 & reg) {
-    const float norm = float(xb->norm);
-    const int off = il * 4;
-    const uint8_t qb0 = xb->qs[off / 2];
-    const uint8_t qb1 = xb->qs[(off + 2) / 2];
-    reg = type4(
-        float(turbo_centroids_4bit_h[(qb0     ) & 0xF]),
-        float(turbo_centroids_4bit_h[(qb0 >> 4) & 0xF]),
-        float(turbo_centroids_4bit_h[(qb1     ) & 0xF]),
-        float(turbo_centroids_4bit_h[(qb1 >> 4) & 0xF])
-    ) * norm;
+    const half norm_h = xb->norm;
+    const uint8_t qb0 = xb->qs[il * 2];
+    const uint8_t qb1 = xb->qs[il * 2 + 1];
+    reg = type4(half4(
+        turbo_centroids_4bit_h[(qb0     ) & 0xF],
+        turbo_centroids_4bit_h[(qb0 >> 4) & 0xF],
+        turbo_centroids_4bit_h[(qb1     ) & 0xF],
+        turbo_centroids_4bit_h[(qb1 >> 4) & 0xF]
+    ) * norm_h);
 }
 
 // FA dequantizers: use standard (raw) dequantization.

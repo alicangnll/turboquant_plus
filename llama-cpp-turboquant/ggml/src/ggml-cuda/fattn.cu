@@ -882,6 +882,11 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(TURBO4_0, TURBO2_0)
     FATTN_VEC_CASES_ALL_D(TURBO2_0, TURBO4_0)
 
+    // Mixed f16 K + turbo V KV cache types (recommended dense-model config)
+    FATTN_VEC_CASES_ALL_D(F16, TURBO2_0)
+    FATTN_VEC_CASES_ALL_D(F16, TURBO3_0)
+    FATTN_VEC_CASES_ALL_D(F16, TURBO4_0)
+
     return nullptr;
 }
 

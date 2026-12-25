@@ -732,15 +732,17 @@ kernel void kernel_turbo4_dequant_f16(
 // ===== TurboQuant Walsh-Hadamard Transform kernel =====
 // Matches ggml_compute_forward_turbo_wht_f32 (CPU): group_size 64 or 128, optional InnerQ scale,
 // and correct striding when head_dim has multiple groups per row (e.g. two 64-groups in 128-dim).
+// Uses 1 simdgroup (32 lanes) per group with register + simd_shuffle_xor butterflies (0 register spill).
 
 kernel void kernel_turbo_wht(
         constant ggml_metal_kargs_turbo_wht & args,
         device const float * src [[buffer(1)]],
         device       float * dst [[buffer(2)]],
         device const float * scale_inv [[buffer(3)]],
-        uint tgpig [[threadgroup_position_in_grid]],
-        uint tiitg [[thread_index_in_threadgroup]],
-        uint ntg   [[threads_per_threadgroup]]) {
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort3  ntg [[threads_per_threadgroup]]) {
     const int32_t gs = args.group_size;
     const int32_t hd = args.head_dim;
     if (gs != 64 && gs != 128) { return; }
@@ -748,52 +750,91 @@ kernel void kernel_turbo_wht(
 
     const int32_t gph = hd / gs;
     const int64_t n_groups = args.n_elements / (int64_t) gs;
-    const int64_t group_idx = (int64_t) tgpig * (int64_t) ntg + (int64_t) tiitg;
+    const int64_t group_idx = (int64_t) tgpig.x * (int64_t) ntg.y + (int64_t) sgitg;
     if (group_idx >= n_groups) { return; }
 
     const int64_t head_row   = group_idx / (int64_t) gph;
     const int64_t grp_in_row = group_idx % (int64_t) gph;
     const int64_t base       = head_row * (int64_t) hd + grp_in_row * (int64_t) gs;
 
-    thread float x[128];
-    for (int i = 0; i < gs; i++) {
-        x[i] = src[base + (int64_t) i];
-    }
-
     const bool is_inverse = (args.direction == 1);
     const bool use_scale  = (args.has_scale != 0);
-
-    if (use_scale && !is_inverse) {
-        for (int i = 0; i < gs; i++) {
-            x[i] *= scale_inv[i % gs];
-        }
-    }
 
     constant float * s_first  = is_inverse ? turbo_wht_signs2 : turbo_wht_signs1;
     constant float * s_second = is_inverse ? turbo_wht_signs1 : turbo_wht_signs2;
 
-    for (int i = 0; i < gs; i++) {
-        x[i] *= s_first[i];
-    }
+    if (gs == 128) {
+        const int off = (int) tiisg * 4;
+        float4 v = float4(
+            src[base + off + 0],
+            src[base + off + 1],
+            src[base + off + 2],
+            src[base + off + 3]);
 
-    for (int h = 1; h < gs; h *= 2) {
-        for (int i = 0; i < gs; i += h * 2) {
-            for (int j = i; j < i + h; j++) {
-                float a = x[j];
-                float b = x[j + h];
-                x[j]     = a + b;
-                x[j + h] = a - b;
-            }
+        if (use_scale && !is_inverse) {
+            v *= float4(
+                scale_inv[off + 0],
+                scale_inv[off + 1],
+                scale_inv[off + 2],
+                scale_inv[off + 3]);
         }
-    }
 
-    const float inv_sqrt = 1.0f / sqrt((float) gs);
-    for (int i = 0; i < gs; i++) {
-        float val = x[i] * inv_sqrt * s_second[i];
+        v *= float4(s_first[off + 0], s_first[off + 1], s_first[off + 2], s_first[off + 3]);
+
+        // Stage h=1 and h=2 in registers
+        v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+        v = float4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+
+        // Stages h=4, 8, 16, 32, 64 across the 32 simdgroup lanes
+        for (ushort delta = 1; delta <= 16; delta <<= 1) {
+            float4 p = simd_shuffle_xor(v, delta);
+            v = (tiisg & delta) ? (p - v) : (v + p);
+        }
+
+        const float inv_sqrt = 0.08838834764831845f; // 1/sqrt(128)
+        v *= inv_sqrt * float4(s_second[off + 0], s_second[off + 1], s_second[off + 2], s_second[off + 3]);
+
         if (use_scale && is_inverse) {
-            val *= scale_inv[i % gs];
+            v *= float4(
+                scale_inv[off + 0],
+                scale_inv[off + 1],
+                scale_inv[off + 2],
+                scale_inv[off + 3]);
         }
-        dst[base + (int64_t) i] = val;
+
+        dst[base + off + 0] = v.x;
+        dst[base + off + 1] = v.y;
+        dst[base + off + 2] = v.z;
+        dst[base + off + 3] = v.w;
+    } else {
+        // gs == 64: 2 elements per lane
+        const int off = (int) tiisg * 2;
+        float2 v = float2(src[base + off + 0], src[base + off + 1]);
+
+        if (use_scale && !is_inverse) {
+            v *= float2(scale_inv[off + 0], scale_inv[off + 1]);
+        }
+
+        v *= float2(s_first[off + 0], s_first[off + 1]);
+
+        // Stage h=1 in registers
+        v = float2(v.x + v.y, v.x - v.y);
+
+        // Stages h=2, 4, 8, 16, 32 across the 32 simdgroup lanes
+        for (ushort delta = 1; delta <= 16; delta <<= 1) {
+            float2 p = simd_shuffle_xor(v, delta);
+            v = (tiisg & delta) ? (p - v) : (v + p);
+        }
+
+        const float inv_sqrt = 0.125f; // 1/sqrt(64)
+        v *= inv_sqrt * float2(s_second[off + 0], s_second[off + 1]);
+
+        if (use_scale && is_inverse) {
+            v *= float2(scale_inv[off + 0], scale_inv[off + 1]);
+        }
+
+        dst[base + off + 0] = v.x;
+        dst[base + off + 1] = v.y;
     }
 }
 

@@ -1,23 +1,15 @@
+#include "common-reduce.cuh"
 #include "turbo-quant.cuh"
 #include "turbo-wht.cuh"
 
 // ─── CUDA kernel ──────────────────────────────────────────────────────────────
 //
 // Templated on direction and group_size (128 or 64).
-// One block per group, group_size threads per block.
+// 1 warp (32 lanes) per group, 4 warps (128 threads) per block.
+// Pure register + warp-shuffle butterflies: ZERO shared memory and ZERO __syncthreads().
 // direction: 0 = forward (signs1 → WHT → signs2), 1 = inverse (signs2 → WHT → signs1)
-//
-// When head_dim is not a multiple of group_size, only the full groups
-// within each head are processed.  Tail elements are left unchanged (identity).
-//
-// Algorithm mirrors the CPU implementation in ggml-cpu/ops.cpp:
-//   1. Apply s_first elementwise
-//   2. Radix-2 Hadamard butterfly (log2(group_size) stages, in-place)
-//   3. Normalize by 1/sqrt(group_size) and apply s_second elementwise
-//
-// InnerQ scale_inv: when non-null, applies per-channel inverse scaling for
-// Q/V equalization. For forward (Q rotation): multiply BEFORE signs+WHT.
-// For inverse (V un-rotation): multiply AFTER WHT+signs.
+
+static constexpr int TURBO_WHT_WARPS_PER_BLOCK = 4;
 
 template <int direction, int group_size>
 static __global__ void k_turbo_wht_f32(const float * __restrict__ src,
@@ -28,71 +20,126 @@ static __global__ void k_turbo_wht_f32(const float * __restrict__ src,
                                         int64_t groups_per_head) {
     static_assert(group_size == 128 || group_size == 64, "group_size must be 128 or 64");
 
-    const int64_t g = blockIdx.x;
+    const int64_t g = (int64_t)blockIdx.x * TURBO_WHT_WARPS_PER_BLOCK + (threadIdx.x >> 5);
     if (g >= n_groups) return;
 
-    const int t = threadIdx.x;  // 0 .. group_size-1
+    const int lane = threadIdx.x & 31;  // 0 .. 31
 
-    // Map group index to position in the tensor:
-    // each head has groups_per_head full groups, then a gap of tail elements.
-    const int64_t head_idx     = g / groups_per_head;
-    const int64_t grp_in_head  = g % groups_per_head;
-    const int64_t base         = head_idx * head_dim + grp_in_head * group_size;
+    const int64_t head_idx    = g / groups_per_head;
+    const int64_t grp_in_head = g % groups_per_head;
+    const int64_t base        = head_idx * head_dim + grp_in_head * group_size;
 
-    __shared__ float x[group_size];
+    const float * s_first  = (group_size == 128)
+        ? ((direction == 0) ? TURBO_WHT_SIGNS1    : TURBO_WHT_SIGNS2)
+        : ((direction == 0) ? TURBO_WHT_SIGNS1_64 : TURBO_WHT_SIGNS2_64);
+    const float * s_second = (group_size == 128)
+        ? ((direction == 0) ? TURBO_WHT_SIGNS2    : TURBO_WHT_SIGNS1)
+        : ((direction == 0) ? TURBO_WHT_SIGNS2_64 : TURBO_WHT_SIGNS1_64);
 
-    // Load from global memory
-    x[t] = src[base + t];
-    __syncthreads();
+    if constexpr (group_size == 128) {
+        const int off = lane * 4;
+        float v0 = src[base + off + 0];
+        float v1 = src[base + off + 1];
+        float v2 = src[base + off + 2];
+        float v3 = src[base + off + 3];
 
-    // InnerQ forward: apply scale_inv BEFORE signs+WHT (for Q pre-rotation)
-    if (direction == 0 && scale_inv != nullptr) {
-        x[t] *= scale_inv[t % group_size];
-        __syncthreads();
-    }
+        if (direction == 0 && scale_inv != nullptr) {
+            v0 *= scale_inv[off + 0];
+            v1 *= scale_inv[off + 1];
+            v2 *= scale_inv[off + 2];
+            v3 *= scale_inv[off + 3];
+        }
 
-    // Apply first sign array
-    if (group_size == 128) {
-        x[t] *= (direction == 0) ? TURBO_WHT_SIGNS1[t] : TURBO_WHT_SIGNS2[t];
+        v0 *= s_first[off + 0];
+        v1 *= s_first[off + 1];
+        v2 *= s_first[off + 2];
+        v3 *= s_first[off + 3];
+
+        // Stage h=1 and h=2 in registers
+        {
+            const float a0 = v0 + v1, a1 = v0 - v1;
+            const float a2 = v2 + v3, a3 = v2 - v3;
+            v0 = a0 + a2;
+            v1 = a1 + a3;
+            v2 = a0 - a2;
+            v3 = a1 - a3;
+        }
+
+        // Stages h=4, 8, 16, 32, 64 across the 32 warp lanes
+#pragma unroll
+        for (int delta = 1; delta <= 16; delta <<= 1) {
+            const float p0 = ggml_cuda_shfl_xor(v0, delta, 32);
+            const float p1 = ggml_cuda_shfl_xor(v1, delta, 32);
+            const float p2 = ggml_cuda_shfl_xor(v2, delta, 32);
+            const float p3 = ggml_cuda_shfl_xor(v3, delta, 32);
+            const bool upper = (lane & delta) != 0;
+            v0 = upper ? (p0 - v0) : (v0 + p0);
+            v1 = upper ? (p1 - v1) : (v1 + p1);
+            v2 = upper ? (p2 - v2) : (v2 + p2);
+            v3 = upper ? (p3 - v3) : (v3 + p3);
+        }
+
+        constexpr float inv_sqrt = 0.08838834764831845f; // 1/sqrt(128)
+        v0 *= inv_sqrt * s_second[off + 0];
+        v1 *= inv_sqrt * s_second[off + 1];
+        v2 *= inv_sqrt * s_second[off + 2];
+        v3 *= inv_sqrt * s_second[off + 3];
+
+        if (direction == 1 && scale_inv != nullptr) {
+            v0 *= scale_inv[off + 0];
+            v1 *= scale_inv[off + 1];
+            v2 *= scale_inv[off + 2];
+            v3 *= scale_inv[off + 3];
+        }
+
+        dst[base + off + 0] = v0;
+        dst[base + off + 1] = v1;
+        dst[base + off + 2] = v2;
+        dst[base + off + 3] = v3;
     } else {
-        x[t] *= (direction == 0) ? TURBO_WHT_SIGNS1_64[t] : TURBO_WHT_SIGNS2_64[t];
+        // group_size == 64: 2 elements per lane
+        const int off = lane * 2;
+        float v0 = src[base + off + 0];
+        float v1 = src[base + off + 1];
+
+        if (direction == 0 && scale_inv != nullptr) {
+            v0 *= scale_inv[off + 0];
+            v1 *= scale_inv[off + 1];
+        }
+
+        v0 *= s_first[off + 0];
+        v1 *= s_first[off + 1];
+
+        // Stage h=1 in registers
+        {
+            const float a0 = v0 + v1;
+            const float a1 = v0 - v1;
+            v0 = a0;
+            v1 = a1;
+        }
+
+        // Stages h=2, 4, 8, 16, 32 across the 32 warp lanes
+#pragma unroll
+        for (int delta = 1; delta <= 16; delta <<= 1) {
+            const float p0 = ggml_cuda_shfl_xor(v0, delta, 32);
+            const float p1 = ggml_cuda_shfl_xor(v1, delta, 32);
+            const bool upper = (lane & delta) != 0;
+            v0 = upper ? (p0 - v0) : (v0 + p0);
+            v1 = upper ? (p1 - v1) : (v1 + p1);
+        }
+
+        constexpr float inv_sqrt = 0.125f; // 1/sqrt(64)
+        v0 *= inv_sqrt * s_second[off + 0];
+        v1 *= inv_sqrt * s_second[off + 1];
+
+        if (direction == 1 && scale_inv != nullptr) {
+            v0 *= scale_inv[off + 0];
+            v1 *= scale_inv[off + 1];
+        }
+
+        dst[base + off + 0] = v0;
+        dst[base + off + 1] = v1;
     }
-    __syncthreads();
-
-    // WHT butterfly — log2(group_size) stages.
-    // In stage h, threads where (t % (2h)) < h read x[t] and x[t+h],
-    // then write x[t] = a+b and x[t+h] = a-b.  Each active thread
-    // owns a disjoint pair, so no intra-stage conflicts exist.
-#define WHT_STAGE(h) \
-    if (t % (2*(h)) < (h)) { float a = x[t], b = x[t+(h)]; x[t] = a+b; x[t+(h)] = a-b; } \
-    __syncthreads();
-
-    WHT_STAGE(1)
-    WHT_STAGE(2)
-    WHT_STAGE(4)
-    WHT_STAGE(8)
-    WHT_STAGE(16)
-    WHT_STAGE(32)
-    if (group_size == 128) { WHT_STAGE(64) }
-#undef WHT_STAGE
-
-    // Normalize and apply second sign array, write to output
-    constexpr float inv_sqrt = (group_size == 128) ? 0.08838834764831845f : 0.125f;
-    float result;
-    if (group_size == 128) {
-        result = x[t] * inv_sqrt *
-            ((direction == 0) ? TURBO_WHT_SIGNS2[t] : TURBO_WHT_SIGNS1[t]);
-    } else {
-        result = x[t] * inv_sqrt *
-            ((direction == 0) ? TURBO_WHT_SIGNS2_64[t] : TURBO_WHT_SIGNS1_64[t]);
-    }
-
-    // InnerQ inverse: apply scale_inv AFTER WHT+signs (for V un-rotation)
-    if (direction == 1 && scale_inv != nullptr) {
-        result *= scale_inv[t % group_size];
-    }
-
-    dst[base + t] = result;
 }
 
 // ─── Simple copy kernel for tail elements (identity pass-through) ────────────
@@ -142,18 +189,18 @@ void ggml_cuda_turbo_wht(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t stream = ctx.stream();
 
-    // Process full groups
+    // Process full groups: 1 warp (32 lanes) per group, 4 warps (128 threads) per block
     if (n_groups > 0) {
-        dim3 blocks(n_groups);
+        const unsigned int n_blocks = (unsigned int)((n_groups + TURBO_WHT_WARPS_PER_BLOCK - 1) / TURBO_WHT_WARPS_PER_BLOCK);
+        dim3 blocks(n_blocks);
+        dim3 threads(TURBO_WHT_WARPS_PER_BLOCK * 32);
         if (group_size == 128) {
-            dim3 threads(128);
             if (direction == 0) {
                 k_turbo_wht_f32<0, 128><<<blocks, threads, 0, stream>>>(src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
             } else {
                 k_turbo_wht_f32<1, 128><<<blocks, threads, 0, stream>>>(src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
             }
         } else {
-            dim3 threads(64);
             if (direction == 0) {
                 k_turbo_wht_f32<0, 64><<<blocks, threads, 0, stream>>>(src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
             } else {

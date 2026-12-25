@@ -1305,25 +1305,36 @@ int ggml_metal_op_set_rows(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_set_rows(lib, op);
 
+    const bool is_turbo = op->type == GGML_TYPE_TURBO2_0 ||
+                          op->type == GGML_TYPE_TURBO3_0 ||
+                          op->type == GGML_TYPE_TURBO4_0;
+
     const int32_t nk0 = ne0/ggml_blck_size(op->type);
 
     int nth = 32; // SIMD width
-
-    while (nth < nk0 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
-        nth *= 2;
-    }
-
     int nrptg = 1;
-    if (nth > nk0) {
-        nrptg = (nth + nk0 - 1)/nk0;
-        nth   = nk0;
 
-        if (nrptg*nth > ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
-            nrptg--;
+    if (is_turbo) {
+        // TurboQuant set_rows kernels use 1 simdgroup (32 lanes) per row,
+        // cooperating across 128-element WHT groups with zero register spill.
+        const int max_nsg = std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32);
+        nrptg = std::min(std::min(4, max_nsg), std::max(1, ne01));
+    } else {
+        while (nth < nk0 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+            nth *= 2;
         }
-    }
 
-    nth = std::min(nth, nk0);
+        if (nth > nk0) {
+            nrptg = (nth + nk0 - 1)/nk0;
+            nth   = nk0;
+
+            if (nrptg*nth > ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+                nrptg--;
+            }
+        }
+
+        nth = std::min(nth, nk0);
+    }
 
     ggml_metal_kargs_set_rows args = {
         /*.nk0  =*/ nk0,
@@ -2251,15 +2262,11 @@ int ggml_metal_op_turbo_wht(ggml_metal_op_t ctx, int idx) {
     // Buffer 3 must always be bound; ignored in shader when has_scale == 0.
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(has_scale ? scale : op->src[0]), ida++);
 
-    // For single-token generation, n_groups is often very small (e.g., 8 for LLaMA-3.1 8B).
-    // Launching 256 threads for 8 groups wastes GPU occupancy and increases scheduler latency.
-    // Clamp to a power-of-two >= SIMD width (32) for correct execution, but scale to workload.
-    int threads_per_tg = 32; // minimum SIMD width for Metal
-    while (threads_per_tg < (int) n_groups && threads_per_tg < 256) {
-        threads_per_tg *= 2;
-    }
-    const int n_threadgroups = (int) ((n_groups + threads_per_tg - 1) / threads_per_tg);
-    ggml_metal_encoder_dispatch_threadgroups(enc, n_threadgroups, 1, 1, threads_per_tg, 1, 1);
+    // 1 simdgroup (32 lanes) per WHT group; up to 4 simdgroups (128 threads) per threadgroup.
+    const int max_nsg = std::max(1, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32);
+    const int nsg = std::min(std::min(4, max_nsg), std::max(1, (int) n_groups));
+    const int n_threadgroups = (int) ((n_groups + nsg - 1) / nsg);
+    ggml_metal_encoder_dispatch_threadgroups(enc, n_threadgroups, 1, 1, 32, nsg, 1);
 
     return 1;
 }

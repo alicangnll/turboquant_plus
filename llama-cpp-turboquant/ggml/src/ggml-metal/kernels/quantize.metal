@@ -739,10 +739,49 @@ typedef decltype(kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_t
 template [[host_name("kernel_set_rows_f32_i64_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_tq2_0>;
 template [[host_name("kernel_set_rows_f32_i32_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int32_t, QK_K, block_tq2_0, quantize_tq2_0>;
 
-// TurboQuant set_rows kernel — block size 128 (QK_TURBO3/QK_TURBO4)
-// TurboQuant SET_ROWS kernel — processes QK_TURBO3_GROUP (128) elements per iteration,
-// writes QK_TURBO3_GROUP/QK_TURBO3 (4) blocks per iteration.
-// The rotation operates on 128 elements, then results are split into 32-element blocks.
+// Simdgroup-cooperative 128-element forward WHT rotation (32 lanes x 4 floats, 0 register spill)
+static inline float4 turbo_simd_rotate_forward_128(float4 v, ushort lane) {
+    const int off = (int) lane * 4;
+    v *= float4(turbo_wht_signs1[off + 0], turbo_wht_signs1[off + 1], turbo_wht_signs1[off + 2], turbo_wht_signs1[off + 3]);
+
+    // Stage h=1 and h=2 in registers
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+
+    // Stages h=4, 8, 16, 32, 64 across the 32 simdgroup lanes
+    for (ushort delta = 1; delta <= 16; delta <<= 1) {
+        float4 p = simd_shuffle_xor(v, delta);
+        v = (lane & delta) ? (p - v) : (v + p);
+    }
+
+    const float inv_sqrt = 0.08838834764831845f; // 1/sqrt(128)
+    v *= inv_sqrt * float4(turbo_wht_signs2[off + 0], turbo_wht_signs2[off + 1], turbo_wht_signs2[off + 2], turbo_wht_signs2[off + 3]);
+    return v;
+}
+
+static inline uint8_t turbo_nearest_2bit(float rv) {
+    uint8_t idx = (rv >= turbo_mid_2bit[1]) ? 2 : 0;
+    idx += (rv >= turbo_mid_2bit[idx]) ? 1 : 0;
+    return idx;
+}
+
+static inline uint8_t turbo_nearest_3bit(float rv) {
+    uint8_t idx = (rv >= turbo_mid_3bit[3]) ? 4 : 0;
+    idx += (rv >= turbo_mid_3bit[idx + 1]) ? 2 : 0;
+    idx += (rv >= turbo_mid_3bit[idx]) ? 1 : 0;
+    return idx;
+}
+
+static inline uint8_t turbo_nearest_4bit(float rv) {
+    uint8_t idx = (rv >= turbo_mid_4bit[7]) ? 8 : 0;
+    idx += (rv >= turbo_mid_4bit[idx + 3]) ? 4 : 0;
+    idx += (rv >= turbo_mid_4bit[idx + 1]) ? 2 : 0;
+    idx += (rv >= turbo_mid_4bit[idx]) ? 1 : 0;
+    return idx;
+}
+
+// TurboQuant3 SET_ROWS kernel — 1 simdgroup (32 lanes x 4 floats) per 128-element group,
+// writes 4x32-element blocks per group with 0 register spill and 0 global RMW.
 template<typename TI, typename block_q, int QK, void (*quantize_func)(device const float *, device block_q &)>
 kernel void kernel_set_rows_turbo(
         constant ggml_metal_kargs_set_rows & args,
@@ -750,13 +789,14 @@ kernel void kernel_set_rows_turbo(
         device const  void * src1,
         device       float * dst,
         uint3                tgpig[[threadgroup_position_in_grid]],
-        uint                 tiitg[[thread_index_in_threadgroup]],
+        ushort               tiisg[[thread_index_in_simdgroup]],
+        ushort               sgitg[[simdgroup_index_in_threadgroup]],
         uint3                tptg [[threads_per_threadgroup]]) {
     const int32_t i03 = tgpig.z;
     const int32_t i02 = tgpig.y;
     const int32_t i12 = i03%args.ne12;
     const int32_t i11 = i02%args.ne11;
-    const int32_t i01 = tgpig.x*tptg.y + tiitg/tptg.x;
+    const int32_t i01 = tgpig.x*tptg.y + sgitg;
     if (i01 >= args.ne01) return;
 
     const int32_t i10 = i01;
@@ -765,72 +805,55 @@ kernel void kernel_set_rows_turbo(
           device block_q * dst_row = (      device block_q *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
     const device float   * src_row = (const device float   *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
-    // Process in groups of 4 blocks (128 elements) for rotation
-    const int blocks_per_group = QK_TURBO3_GROUP / QK;  // 128/32 = 4
+    const int blocks_per_group = QK_TURBO3_GROUP / QK;  // 128/128 = 1
     const int n_groups = args.nk0 / blocks_per_group;
+    const int off = (int) tiisg * 4;
+    const int b   = (QK == 128) ? 0 : (int) (tiisg >> 3);
+    const int k   = (QK == 128) ? (int) tiisg : (int) (tiisg & 7);
 
-    for (int grp = tiitg%tptg.x; grp < n_groups; grp += tptg.x) {
+    for (int grp = 0; grp < n_groups; grp++) {
         const device float * grp_src = src_row + QK_TURBO3_GROUP * grp;
 
-        // Normalize and rotate the full 128-element group
-        float norm_sq = 0.0f;
-        for (int j = 0; j < QK_TURBO3_GROUP; j++) norm_sq += grp_src[j] * grp_src[j];
-        float grp_norm = sqrt(norm_sq);
-        float inv_norm = grp_norm > 1e-10f ? 1.0f / grp_norm : 0.0f;
+        float4 v = float4(grp_src[off + 0], grp_src[off + 1], grp_src[off + 2], grp_src[off + 3]);
+        const float norm_sq = simd_sum(dot(v, v));
+        const float grp_norm = sqrt(norm_sq);
+        const float inv_norm = grp_norm > 1e-10f ? 1.0f / grp_norm : 0.0f;
 
-        float x[128];
-        for (int j = 0; j < 128; j++) x[j] = grp_src[j] * inv_norm;
-        turbo_rotate_forward(x, turbo_wht_signs1, turbo_wht_signs2);
+        v = turbo_simd_rotate_forward_128(v * inv_norm, tiisg);
 
-        // Split into 4 blocks of 32 elements each
-        // All blocks store the SAME group norm — centroids are in normalized space
-        // Norm correction (ported from @spiritbuun's CUDA implementation):
-        // Accumulate ||centroid_vector||^2 across all 128 elements, then store
-        // grp_norm / ||centroid_vector|| instead of raw grp_norm. This makes
-        // dequantized vectors have the exact original L2 norm at zero decode cost.
-        float recon_norm_sq = 0.0f;
+        const uint8_t idx0 = turbo_nearest_3bit(v.x);
+        const uint8_t idx1 = turbo_nearest_3bit(v.y);
+        const uint8_t idx2 = turbo_nearest_3bit(v.z);
+        const uint8_t idx3 = turbo_nearest_3bit(v.w);
 
-        for (int b = 0; b < blocks_per_group; b++) {
-            device block_q & blk = dst_row[grp * blocks_per_group + b];
-            const int off = b * QK;
+        device block_q & blk = dst_row[grp * blocks_per_group + b];
+        blk.qs[k] = (uint8_t) ((idx0 & 0x3) | ((idx1 & 0x3) << 2) | ((idx2 & 0x3) << 4) | ((idx3 & 0x3) << 6));
 
-            for (int j = 0; j < QK / 4; j++) blk.qs[j] = 0;
-            for (int j = 0; j < QK / 8; j++) blk.signs[j] = 0;
-
-            // Quantize rotated values to 3-bit centroids
-            for (int j = 0; j < QK; j++) {
-                float rv = x[off + j];  // rotated, normalized value
-                uint8_t idx;
-                if      (rv < turbo_mid_3bit[0]) idx = 0;
-                else if (rv < turbo_mid_3bit[1]) idx = 1;
-                else if (rv < turbo_mid_3bit[2]) idx = 2;
-                else if (rv < turbo_mid_3bit[3]) idx = 3;
-                else if (rv < turbo_mid_3bit[4]) idx = 4;
-                else if (rv < turbo_mid_3bit[5]) idx = 5;
-                else if (rv < turbo_mid_3bit[6]) idx = 6;
-                else                              idx = 7;
-
-                blk.qs[j / 4] |= (idx & 0x3) << ((j % 4) * 2);
-                if (idx & 0x4) blk.signs[j / 8] |= (1 << (j % 8));
-
-                // Accumulate centroid reconstruction norm for norm correction
-                float c = turbo_centroids_3bit[idx];
-                recon_norm_sq += c * c;
-            }
+        const uint s4 = ((idx0 >> 2) & 1u)
+                      | (((idx1 >> 2) & 1u) << 1)
+                      | (((idx2 >> 2) & 1u) << 2)
+                      | (((idx3 >> 2) & 1u) << 3);
+        const uint s4_hi = simd_shuffle_xor(s4, 1);
+        if ((k & 1) == 0) {
+            blk.signs[k >> 1] = (uint8_t) (s4 | (s4_hi << 4));
         }
 
-        // Norm correction: store corrected norm so dequant(x) has exact original L2 norm.
-        // Zero decode cost — dequant already multiplies by stored norm.
-        float recon_norm = sqrt(recon_norm_sq);
-        float corrected_norm = (recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm;
-        for (int b = 0; b < blocks_per_group; b++) {
-            dst_row[grp * blocks_per_group + b].norm = half(corrected_norm);
+        const float4 c = float4(
+            turbo_centroids_3bit[idx0],
+            turbo_centroids_3bit[idx1],
+            turbo_centroids_3bit[idx2],
+            turbo_centroids_3bit[idx3]);
+        const float recon_norm = sqrt(simd_sum(dot(c, c)));
+        const float corrected_norm = (recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm;
+
+        if (k == 0) {
+            blk.norm = half(corrected_norm);
         }
     }
 }
 
-// TurboQuant2 SET_ROWS kernel — 2-bit PolarQuant, 4 centroids, no signs byte.
-// Same 128-element group WHT rotation as turbo3, but simpler quantization.
+// TurboQuant2 SET_ROWS kernel — 1 simdgroup (32 lanes x 4 floats) per 128-element group,
+// 2-bit PolarQuant, 4 centroids, no signs byte.
 template<typename TI>
 kernel void kernel_set_rows_turbo2(
         constant ggml_metal_kargs_set_rows & args,
@@ -838,13 +861,14 @@ kernel void kernel_set_rows_turbo2(
         device const  void * src1,
         device       float * dst,
         uint3                tgpig[[threadgroup_position_in_grid]],
-        uint                 tiitg[[thread_index_in_threadgroup]],
+        ushort               tiisg[[thread_index_in_simdgroup]],
+        ushort               sgitg[[simdgroup_index_in_threadgroup]],
         uint3                tptg [[threads_per_threadgroup]]) {
     const int32_t i03 = tgpig.z;
     const int32_t i02 = tgpig.y;
     const int32_t i12 = i03%args.ne12;
     const int32_t i11 = i02%args.ne11;
-    const int32_t i01 = tgpig.x*tptg.y + tiitg/tptg.x;
+    const int32_t i01 = tgpig.x*tptg.y + sgitg;
     if (i01 >= args.ne01) return;
 
     const int32_t i10 = i01;
@@ -853,56 +877,46 @@ kernel void kernel_set_rows_turbo2(
           device block_turbo2_0 * dst_row = (      device block_turbo2_0 *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
     const device float           * src_row = (const device float           *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
-    // Process in groups of 4 blocks (128 elements) for rotation
-    const int blocks_per_group = QK_TURBO2_GROUP / QK_TURBO2;  // 128/32 = 4
+    const int blocks_per_group = QK_TURBO2_GROUP / QK_TURBO2;  // 128/128 = 1
     const int n_groups = args.nk0 / blocks_per_group;
+    const int off = (int) tiisg * 4;
+    const int b   = (QK_TURBO2 == 128) ? 0 : (int) (tiisg >> 3);
+    const int k   = (QK_TURBO2 == 128) ? (int) tiisg : (int) (tiisg & 7);
 
-    for (int grp = tiitg%tptg.x; grp < n_groups; grp += tptg.x) {
+    for (int grp = 0; grp < n_groups; grp++) {
         const device float * grp_src = src_row + QK_TURBO2_GROUP * grp;
 
-        float norm_sq = 0.0f;
-        for (int j = 0; j < QK_TURBO2_GROUP; j++) norm_sq += grp_src[j] * grp_src[j];
-        float grp_norm = sqrt(norm_sq);
-        float inv_norm = grp_norm > 1e-10f ? 1.0f / grp_norm : 0.0f;
+        float4 v = float4(grp_src[off + 0], grp_src[off + 1], grp_src[off + 2], grp_src[off + 3]);
+        const float norm_sq = simd_sum(dot(v, v));
+        const float grp_norm = sqrt(norm_sq);
+        const float inv_norm = grp_norm > 1e-10f ? 1.0f / grp_norm : 0.0f;
 
-        float x[128];
-        for (int j = 0; j < 128; j++) x[j] = grp_src[j] * inv_norm;
-        turbo_rotate_forward(x, turbo_wht_signs1, turbo_wht_signs2);
+        v = turbo_simd_rotate_forward_128(v * inv_norm, tiisg);
 
-        float recon_norm_sq = 0.0f;
+        const uint8_t idx0 = turbo_nearest_2bit(v.x);
+        const uint8_t idx1 = turbo_nearest_2bit(v.y);
+        const uint8_t idx2 = turbo_nearest_2bit(v.z);
+        const uint8_t idx3 = turbo_nearest_2bit(v.w);
 
-        for (int b = 0; b < blocks_per_group; b++) {
-            device block_turbo2_0 & blk = dst_row[grp * blocks_per_group + b];
-            const int off = b * QK_TURBO2;
+        device block_turbo2_0 & blk = dst_row[grp * blocks_per_group + b];
+        blk.qs[k] = (uint8_t) (idx0 | (idx1 << 2) | (idx2 << 4) | (idx3 << 6));
 
-            for (int j = 0; j < QK_TURBO2 / 4; j++) blk.qs[j] = 0;
+        const float4 c = float4(
+            turbo_centroids_2bit[idx0],
+            turbo_centroids_2bit[idx1],
+            turbo_centroids_2bit[idx2],
+            turbo_centroids_2bit[idx3]);
+        const float recon_norm = sqrt(simd_sum(dot(c, c)));
+        const float corrected_norm = (recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm;
 
-            for (int j = 0; j < QK_TURBO2; j++) {
-                float rv = x[off + j];
-                uint8_t idx;
-                if      (rv < turbo_mid_2bit[0]) idx = 0;
-                else if (rv < turbo_mid_2bit[1]) idx = 1;
-                else if (rv < turbo_mid_2bit[2]) idx = 2;
-                else                              idx = 3;
-
-                blk.qs[j / 4] |= (idx & 0x3) << ((j % 4) * 2);
-
-                float c = turbo_centroids_2bit[idx];
-                recon_norm_sq += c * c;
-            }
-        }
-
-        float recon_norm = sqrt(recon_norm_sq);
-        float corrected_norm = (recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm;
-        for (int b = 0; b < blocks_per_group; b++) {
-            dst_row[grp * blocks_per_group + b].norm = half(corrected_norm);
+        if (k == 0) {
+            blk.norm = half(corrected_norm);
         }
     }
 }
 
-// TurboQuant4 SET_ROWS kernel — processes 128 elements per block.
-// Unlike turbo3 (4x32 blocks), turbo4 uses single 128-element blocks
-// with packed 3-bit indices and QJL signs.
+// TurboQuant4 SET_ROWS kernel — 1 simdgroup (32 lanes x 4 floats) per 128-element block,
+// 4-bit nibble packing (2 disjoint bytes per lane, 0 register spill, 0 global RMW).
 template<typename TI>
 kernel void kernel_set_rows_turbo4(
         constant ggml_metal_kargs_set_rows & args,
@@ -910,13 +924,14 @@ kernel void kernel_set_rows_turbo4(
         device const  void * src1,
         device       float * dst,
         uint3                tgpig[[threadgroup_position_in_grid]],
-        uint                 tiitg[[thread_index_in_threadgroup]],
+        ushort               tiisg[[thread_index_in_simdgroup]],
+        ushort               sgitg[[simdgroup_index_in_threadgroup]],
         uint3                tptg [[threads_per_threadgroup]]) {
     const int32_t i03 = tgpig.z;
     const int32_t i02 = tgpig.y;
     const int32_t i12 = i03%args.ne12;
     const int32_t i11 = i02%args.ne11;
-    const int32_t i01 = tgpig.x*tptg.y + tiitg/tptg.x;
+    const int32_t i01 = tgpig.x*tptg.y + sgitg;
     if (i01 >= args.ne01) return;
 
     const int32_t i10 = i01;
@@ -925,64 +940,40 @@ kernel void kernel_set_rows_turbo4(
           device block_turbo4_0 * dst_row = (      device block_turbo4_0 *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
     const device float           * src_row = (const device float         *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
-    // Each block is one 128-element group (nk0 = ne0 / QK_TURBO4)
     const int n_blocks = args.nk0;
+    const int off = (int) tiisg * 4;
+    const int qb  = (int) tiisg * 2;
 
-    for (int blk_idx = tiitg%tptg.x; blk_idx < n_blocks; blk_idx += tptg.x) {
+    for (int blk_idx = 0; blk_idx < n_blocks; blk_idx++) {
         const device float * blk_src = src_row + QK_TURBO4 * blk_idx;
         device block_turbo4_0 & blk = dst_row[blk_idx];
 
-        // Step 1: Compute norm + normalize
-        float norm_sq = 0.0f;
-        for (int j = 0; j < QK_TURBO4; j++) norm_sq += blk_src[j] * blk_src[j];
-        float grp_norm = sqrt(norm_sq);
-        float inv_norm = grp_norm > 1e-10f ? 1.0f / grp_norm : 0.0f;
+        float4 v = float4(blk_src[off + 0], blk_src[off + 1], blk_src[off + 2], blk_src[off + 3]);
+        const float norm_sq = simd_sum(dot(v, v));
+        const float grp_norm = sqrt(norm_sq);
+        const float inv_norm = grp_norm > 1e-10f ? 1.0f / grp_norm : 0.0f;
 
-        float x[128];
-        for (int j = 0; j < 128; j++) {
-            x[j] = blk_src[j] * inv_norm;
+        v = turbo_simd_rotate_forward_128(v * inv_norm, tiisg);
+
+        const uint8_t idx0 = turbo_nearest_4bit(v.x);
+        const uint8_t idx1 = turbo_nearest_4bit(v.y);
+        const uint8_t idx2 = turbo_nearest_4bit(v.z);
+        const uint8_t idx3 = turbo_nearest_4bit(v.w);
+
+        blk.qs[qb + 0] = (uint8_t) (idx0 | (idx1 << 4));
+        blk.qs[qb + 1] = (uint8_t) (idx2 | (idx3 << 4));
+
+        const float4 c = float4(
+            turbo_centroids_4bit[idx0],
+            turbo_centroids_4bit[idx1],
+            turbo_centroids_4bit[idx2],
+            turbo_centroids_4bit[idx3]);
+        const float recon_norm = sqrt(simd_sum(dot(c, c)));
+
+        if (tiisg == 0) {
+            blk.rnorm = half(0.0f);
+            blk.norm  = half((recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm);
         }
-
-        // Step 2: WHT rotate
-        turbo_rotate_forward(x, turbo_wht_signs1, turbo_wht_signs2);
-
-        // Step 3: 4-bit PolarQuant — nibble packing (2 indices per byte)
-        for (int j = 0; j < QK_TURBO4 / 2; j++) blk.qs[j] = 0;
-        // qs[64] covers full nibble range — no signs field in 4-bit struct
-
-        float recon_norm_sq = 0.0f;
-        for (int j = 0; j < 128; j++) {
-            float val = x[j];
-            uint8_t idx;
-            if      (val < turbo_mid_4bit[ 0]) idx = 0;
-            else if (val < turbo_mid_4bit[ 1]) idx = 1;
-            else if (val < turbo_mid_4bit[ 2]) idx = 2;
-            else if (val < turbo_mid_4bit[ 3]) idx = 3;
-            else if (val < turbo_mid_4bit[ 4]) idx = 4;
-            else if (val < turbo_mid_4bit[ 5]) idx = 5;
-            else if (val < turbo_mid_4bit[ 6]) idx = 6;
-            else if (val < turbo_mid_4bit[ 7]) idx = 7;
-            else if (val < turbo_mid_4bit[ 8]) idx = 8;
-            else if (val < turbo_mid_4bit[ 9]) idx = 9;
-            else if (val < turbo_mid_4bit[10]) idx = 10;
-            else if (val < turbo_mid_4bit[11]) idx = 11;
-            else if (val < turbo_mid_4bit[12]) idx = 12;
-            else if (val < turbo_mid_4bit[13]) idx = 13;
-            else if (val < turbo_mid_4bit[14]) idx = 14;
-            else                               idx = 15;
-
-            // 4-bit nibble pack: 2 elements per byte
-            blk.qs[j / 2] |= (idx & 0xF) << ((j % 2) * 4);
-
-            float c = turbo_centroids_4bit[idx];
-            recon_norm_sq += c * c;
-        }
-
-        blk.rnorm = half(0.0f);  // reserved field, unused in 4-bit mode
-
-        // Norm correction
-        float recon_norm = sqrt(recon_norm_sq);
-        blk.norm = half((recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm);
     }
 }
 

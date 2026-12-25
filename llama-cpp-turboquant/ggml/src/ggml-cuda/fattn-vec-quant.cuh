@@ -537,45 +537,42 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo3_0(
 
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
+        // All 2*cpy_ne (<= 8) elements in this chunk share one block (ib) and one signs byte.
+        const int elem_base = (k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne) * 2;
+        const int ib        = elem_base / QK_TURBO3;
+        const int j_base    = elem_base % QK_TURBO3;
+
+        const float   norm     = __half2float(K_turbo[ib].norm);
+        const uint8_t sgn_byte = K_turbo[ib].signs[j_base / 8];
+        float block_sum = 0.0f;
+
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
-            const int k_KQ = k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne + k_KQ_1;
+            const int j0 = j_base + k_KQ_1 * 2;
 
-            // elem0 is always even; elem0 and elem1 are always in the same block,
-            // the same qs byte (j0%4 ∈ {0,2}), and the same signs byte (j0%8 ∈ {0,2,4,6}).
-            const int elem0 = k_KQ * 2;                  // always even
-            const int ib    = elem0 / QK_TURBO3;          // shared block index
-            const int j0    = elem0 % QK_TURBO3;          // always even, 0..30
+            const uint8_t qs_byte = K_turbo[ib].qs[j0 / 4];
+            const int     shift   = (j0 % 4) * 2;
+            const uint8_t idx0    = ((qs_byte >> shift)     & 0x3) | (((sgn_byte >> (j0 % 8))     & 0x1) << 2);
+            const uint8_t idx1    = ((qs_byte >> (shift+2)) & 0x3) | (((sgn_byte >> (j0 % 8 + 1)) & 0x1) << 2);
 
-            // Single loads for the shared block fields
-            const float     norm     = __half2float(K_turbo[ib].norm);
-            const uint8_t   qs_byte  = K_turbo[ib].qs[j0 / 4];      // covers both j0 and j0+1
-            const uint8_t   sgn_byte = K_turbo[ib].signs[j0 / 8];   // covers both j0 and j0+1
-
-            // Extract 3-bit indices for elem0 and elem1 from shared bytes
-            const int     shift  = (j0 % 4) * 2;                     // 0 or 4
-            const uint8_t idx0   = ((qs_byte >> shift)     & 0x3) | (((sgn_byte >> (j0 % 8))     & 0x1) << 2);
-            const uint8_t idx1   = ((qs_byte >> (shift+2)) & 0x3) | (((sgn_byte >> (j0 % 8 + 1)) & 0x1) << 2);
-
-            float2 kv;
-            kv.x = TURBO_CENTROIDS_3BIT[idx0] * norm;
-            kv.y = TURBO_CENTROIDS_3BIT[idx1] * norm;
+            const float2 kv = make_float2(TURBO_CENTROIDS_3BIT[idx0], TURBO_CENTROIDS_3BIT[idx1]);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             const half2 qv = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-            ggml_cuda_mad(sum, make_float2(kv.x, kv.y), __half22float2(qv));
+            ggml_cuda_mad(block_sum, kv, __half22float2(qv));
 #else
             const float2 qv = ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-            sum += kv.x * qv.x + kv.y * qv.y;
+            block_sum += kv.x * qv.x + kv.y * qv.y;
 #endif // V_DOT2_F32_F16_AVAILABLE
         }
+        sum += block_sum * norm;
     }
 
     return sum;
 }
 
 // Turbo2 KQ dot product: dequantize K from turbo2 blocks, dot with Q (float2/half2)
-// Same structure as turbo3 but reads 2-bit indices from qs only (no signs).
+// Hoists block norm load and multiplication outside the inner cpy_ne loop.
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo2_0(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
@@ -591,40 +588,40 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo2_0(
 
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
+        const int elem_base = (k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne) * 2;
+        const int ib        = elem_base / QK_TURBO2;
+        const int j_base    = elem_base % QK_TURBO2;
+
+        const float norm = __half2float(K_turbo[ib].norm);
+        float block_sum = 0.0f;
+
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
-            const int k_KQ = k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne + k_KQ_1;
+            const int j0 = j_base + k_KQ_1 * 2;
 
-            const int elem0 = k_KQ * 2;
-            const int ib    = elem0 / QK_TURBO2;
-            const int j0    = elem0 % QK_TURBO2;
+            const uint8_t qs_byte = K_turbo[ib].qs[j0 / 4];
+            const int     shift   = (j0 % 4) * 2;
+            const uint8_t idx0    = (qs_byte >> shift)     & 0x3;
+            const uint8_t idx1    = (qs_byte >> (shift+2)) & 0x3;
 
-            const float     norm     = __half2float(K_turbo[ib].norm);
-            const uint8_t   qs_byte  = K_turbo[ib].qs[j0 / 4];
-
-            const int     shift  = (j0 % 4) * 2;
-            const uint8_t idx0   = (qs_byte >> shift)     & 0x3;
-            const uint8_t idx1   = (qs_byte >> (shift+2)) & 0x3;
-
-            float2 kv;
-            kv.x = TURBO_CENTROIDS_2BIT[idx0] * norm;
-            kv.y = TURBO_CENTROIDS_2BIT[idx1] * norm;
+            const float2 kv = make_float2(TURBO_CENTROIDS_2BIT[idx0], TURBO_CENTROIDS_2BIT[idx1]);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             const half2 qv = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-            ggml_cuda_mad(sum, make_float2(kv.x, kv.y), __half22float2(qv));
+            ggml_cuda_mad(block_sum, kv, __half22float2(qv));
 #else
             const float2 qv = ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-            sum += kv.x * qv.x + kv.y * qv.y;
+            block_sum += kv.x * qv.x + kv.y * qv.y;
 #endif // V_DOT2_F32_F16_AVAILABLE
         }
+        sum += block_sum * norm;
     }
 
     return sum;
 }
 
 // Turbo4 KQ dot product: dequantize K from turbo4 blocks, dot with Q (float2/half2)
-// 4-bit nibble packed: qs[j/2] >> ((j%2)*4) & 0xF
+// 4-bit nibble packed; hoists block norm outside the inner cpy_ne loop.
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
@@ -640,33 +637,32 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
 
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
+        const int elem_base = (k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne) * 2;
+        const int ib        = elem_base / QK_TURBO4;
+        const int j_base    = elem_base % QK_TURBO4;
+
+        const float norm = __half2float(K_turbo[ib].norm);
+        float block_sum = 0.0f;
+
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
-            const int k_KQ = k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne + k_KQ_1;
+            const int j0 = j_base + k_KQ_1 * 2;
 
-            const int elem0 = k_KQ * 2;                   // always even
-            const int ib    = elem0 / QK_TURBO4;           // block index
-            const int j0    = elem0 % QK_TURBO4;           // always even
-
-            const float   norm    = __half2float(K_turbo[ib].norm);
-            // Both j0 and j0+1 are adjacent nibbles: j0/2 == (j0+1)/2 when j0 is even
             const uint8_t qs_byte = K_turbo[ib].qs[j0 / 2];
+            const uint8_t idx0    = (qs_byte >> 0) & 0xF;
+            const uint8_t idx1    = (qs_byte >> 4) & 0xF;
 
-            const uint8_t idx0 = (qs_byte >> 0) & 0xF;    // low nibble = j0
-            const uint8_t idx1 = (qs_byte >> 4) & 0xF;    // high nibble = j0+1
-
-            float2 kv;
-            kv.x = TURBO_CENTROIDS_4BIT[idx0] * norm;
-            kv.y = TURBO_CENTROIDS_4BIT[idx1] * norm;
+            const float2 kv = make_float2(TURBO_CENTROIDS_4BIT[idx0], TURBO_CENTROIDS_4BIT[idx1]);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             const half2 qv = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-            ggml_cuda_mad(sum, make_float2(kv.x, kv.y), __half22float2(qv));
+            ggml_cuda_mad(block_sum, kv, __half22float2(qv));
 #else
             const float2 qv = ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-            sum += kv.x * qv.x + kv.y * qv.y;
+            block_sum += kv.x * qv.x + kv.y * qv.y;
 #endif // V_DOT2_F32_F16_AVAILABLE
         }
+        sum += block_sum * norm;
     }
 
     return sum;
