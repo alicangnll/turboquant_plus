@@ -64,7 +64,8 @@ echo "5) Llama-3-405B / 500B Class"
 echo "6) GPT 20B (OpenAI OSS-20B Class - ~12 GB)"
 echo "8) Qwen 2.5 Coder 7B/8B (~5 GB)"
 echo "9) Llama 3.1 70B Instruct (~40 GB)"
-read -p "Your choice (1/2/3/4/5/6/8/9) [Default: 4]: " model_choice
+echo "10) TÜBİTAK Bilge-9B-Talimat (Turkish, ~5.2 GB)"
+read -p "Your choice (1/2/3/4/5/6/8/9/10) [Default: 4]: " model_choice
 model_choice=${model_choice:-4}
 
 mkdir -p $ROOT_DIR/models
@@ -111,6 +112,12 @@ case "$model_choice" in
     MODEL_URL="https://huggingface.co/bartowski/Meta-Llama-3.1-70B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-70B-Instruct-Q4_K_M.gguf"
     MODEL_FILE="$ROOT_DIR/models/Meta-Llama-3.1-70B-Instruct-Q4_K_M.gguf"
     CHAT_TEMPLATE="llama3"
+    ;;
+  10|"bilge"|"bilge-9b")
+    MODEL_NAME="TÜBİTAK Bilge-9B-Talimat"
+    MODEL_URL="https://huggingface.co/DenizDius/Bilge-9B-Talimat-GGUF/resolve/main/Bilge-9B-Talimat-compat-Q4_K_M.gguf"
+    MODEL_FILE="$ROOT_DIR/models/Bilge-9B-Talimat-compat-Q4_K_M.gguf"
+    CHAT_TEMPLATE="chatml"
     ;;
   *)
     MODEL_NAME="Qwen 2.5 0.5B"

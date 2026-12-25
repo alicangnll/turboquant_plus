@@ -159,6 +159,21 @@ def get_optimal_config(model_choice, mem_choice):
             "extra_args": "-fa on"
         })
 
+    elif model_choice in ["10", "bilge", "bilge-9b", "bilge-9b-talimat", "9B", "9b"]: # TÜBİTAK Bilge-9B-Talimat (Qwen3 dense)
+        config.update({
+            "num_layers": 36,
+            "num_heads": 32,
+            "num_kv_heads": 8,
+            "head_dim": 128,
+            "ctx_len": 40960 if mem_choice == "1" else (16384 if mem_choice == "2" else 8192),
+            # Dense Qwen3 optimal policy: keep K in f16, compress V with turbo4 (~50% KV savings, >= f16 speed).
+            # In Ultra-Eco (low VRAM), compress both K and V (turbo4/turbo3, ~78% KV savings).
+            "cache_type_k": "turbo4" if mem_choice == "3" else "f16",
+            "cache_type_v": "turbo3" if mem_choice == "3" else "turbo4",
+            "chat_template": "",
+            "extra_args": "-fa on --jinja --temp 0.6 --top-p 0.9 --repeat-penalty 1.0",
+        })
+
     return _apply_mem_tier(config, mem_choice)
 
 
