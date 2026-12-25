@@ -119,6 +119,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             ninja-build \
+            ccache \
             cuda-nvcc-12-8 \
             cuda-cudart-dev-12-8 \
             libcublas-dev-12-8 \
@@ -137,7 +138,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools ninja-build
+          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools ninja-build ccache
           sudo rm -rf /var/lib/apt/lists/*
 
       - name: Install CUDA toolkit (windows-x64-cuda)
@@ -199,6 +200,7 @@ jobs:
           key: turboquant-${{ matrix.target }}${{ matrix.cuda && '-cuda12.8' || '' }}
           max-size: ${{ matrix.cuda && '1.5G' || '500M' }}
           evict-old-files: 1d
+          update-package-index: true
 
       - name: Configure and build (macOS / Linux)
         if: matrix.platform != 'windows'
