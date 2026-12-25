@@ -47,9 +47,47 @@ template [[host_name("kernel_flash_attn_ext_kv_q4_1_f16")]] kernel kernel_flash_
 template [[host_name("kernel_flash_attn_ext_kv_q5_0_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q5_0, 32, dequantize_q5_0>;
 template [[host_name("kernel_flash_attn_ext_kv_q5_1_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q5_1, 32, dequantize_q5_1>;
 template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q8_0, 32, dequantize_q8_0>;
-template [[host_name("kernel_flash_attn_ext_kv_turbo2_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_turbo2_0, QK_TURBO2, dequantize_turbo2_0>;
-template [[host_name("kernel_flash_attn_ext_kv_turbo3_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_turbo3_0, QK_TURBO3, dequantize_turbo3_0>;
-template [[host_name("kernel_flash_attn_ext_kv_turbo4_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_turbo4_0, QK_TURBO4, dequantize_turbo4_0>;
+template <
+    typename block_t,
+    short QK,
+    void (*deq_t4x4)(device const block_t *, short, thread half4x4 &)>
+kernel void kernel_flash_attn_ext_kv_turbo_f16(
+        constant ggml_metal_kargs_flash_attn_ext_kv_f16 & args,
+        device const char * x,
+        device       half * x_dst,
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= (uint) args.nblocks) {
+        return;
+    }
+
+    const uint nb = args.ne0/QK;
+    const uint i0 = gid%nb;
+    uint ib       = gid/nb;
+    const uint i1 = ib%args.ne1;
+    ib /= args.ne1;
+    const uint i2 = ib%args.ne2;
+    const uint i3 = ib/args.ne2;
+
+    const uint64_t offs = i0*args.nb0 + i1*args.nb1 + i2*args.nb2 + i3*args.nb3;
+
+    device const block_t * src = (device const block_t *) (x + offs);
+    device half4 * dst = (device half4 *) x_dst + (QK/4)*gid;
+
+    for (short i = 0; i < QK/16; ++i) {
+        half4x4 reg;
+        deq_t4x4(src, i, reg);
+        dst[4*i + 0] = reg[0];
+        dst[4*i + 1] = reg[1];
+        dst[4*i + 2] = reg[2];
+        dst[4*i + 3] = reg[3];
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_kv_turbo_f16<block_turbo3_0, QK_TURBO3, dequantize_turbo3_0>) kernel_flash_attn_ext_kv_turbo_f16_t;
+
+template [[host_name("kernel_flash_attn_ext_kv_turbo2_f16")]] kernel kernel_flash_attn_ext_kv_turbo_f16_t kernel_flash_attn_ext_kv_turbo_f16<block_turbo2_0, QK_TURBO2, dequantize_turbo2_0>;
+template [[host_name("kernel_flash_attn_ext_kv_turbo3_f16")]] kernel kernel_flash_attn_ext_kv_turbo_f16_t kernel_flash_attn_ext_kv_turbo_f16<block_turbo3_0, QK_TURBO3, dequantize_turbo3_0>;
+template [[host_name("kernel_flash_attn_ext_kv_turbo4_f16")]] kernel kernel_flash_attn_ext_kv_turbo_f16_t kernel_flash_attn_ext_kv_turbo_f16<block_turbo4_0, QK_TURBO4, dequantize_turbo4_0>;
 
 // gather the K/V cache rows referenced by the kv_rows lists into contiguous buffers
 // - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
@@ -136,6 +174,56 @@ template [[host_name("kernel_flash_attn_ext_rows_f16")]]  kernel kernel_flash_at
 template [[host_name("kernel_flash_attn_ext_rows_bf16")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<bfloat>;
 #endif
 template [[host_name("kernel_flash_attn_ext_rows_f8_e4m3")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<uint8_t>;
+
+// Gather and dequantize selected K or V cache rows directly into contiguous F16 buffers.
+// Used for TurboQuant+ kv_rows (Qwen4 QSA): avoids materializing a full-cache F16 copy and
+// dequantizes only the rows referenced by kv_rows using pure half4 _t4 dequantizers.
+template <
+    typename block_t,
+    short QK4,
+    void (*deq_t4)(device const block_t *, short, thread half4 &)>
+kernel void kernel_flash_attn_ext_rows_dequant(
+        constant ggml_metal_kargs_flash_attn_ext_rows_dequant & args,
+        device const char * src,
+        device const int  * rows,
+        device       half * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int64_t i1 = tgpig[0]; // row index in list
+    const int64_t i3 = tgpig[1]; // stream / slice
+
+    const int64_t row       = rows[i1 + i3*args.ne11];
+    const int64_t per_head4 = args.ne0/4;
+    const int64_t total4    = (int64_t) args.ne_12_2 * per_head4;
+
+    device half4 * dst_base = (device half4 *) dst + i3*args.ne_12_2*args.ne11*per_head4;
+
+    for (int64_t idx = tiitg; idx < total4; idx += ntg.x) {
+        const int64_t i2  = idx / per_head4;
+        const int64_t i04 = idx % per_head4;
+
+        device half4 * out = dst_base + (i2*args.ne11 + i1)*per_head4 + i04;
+        if (row >= 0) {
+            const int64_t ib = i04 / QK4;
+            const short   il = (short) (i04 % QK4);
+            device const block_t * blk = (device const block_t *) (src + row*args.nb1 + i2*args.nb2) + ib;
+            half4 reg;
+            deq_t4(blk, il, reg);
+            *out = reg;
+        } else {
+            *out = half4(0.0h);
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_rows_dequant<half4, 1, dequantize_f16_t4>) kernel_flash_attn_ext_rows_dequant_t;
+
+template [[host_name("kernel_flash_attn_ext_rows_dequant_f16")]]    kernel kernel_flash_attn_ext_rows_dequant_t kernel_flash_attn_ext_rows_dequant<half4,          1,           dequantize_f16_t4>;
+template [[host_name("kernel_flash_attn_ext_rows_dequant_q8_0")]]   kernel kernel_flash_attn_ext_rows_dequant_t kernel_flash_attn_ext_rows_dequant<block_q8_0,     8,           dequantize_q8_0_t4>;
+template [[host_name("kernel_flash_attn_ext_rows_dequant_turbo2")]] kernel kernel_flash_attn_ext_rows_dequant_t kernel_flash_attn_ext_rows_dequant<block_turbo2_0, QK_TURBO2/4, dequantize_turbo2_0_t4>;
+template [[host_name("kernel_flash_attn_ext_rows_dequant_turbo3")]] kernel kernel_flash_attn_ext_rows_dequant_t kernel_flash_attn_ext_rows_dequant<block_turbo3_0, QK_TURBO3/4, dequantize_turbo3_0_t4>;
+template [[host_name("kernel_flash_attn_ext_rows_dequant_turbo4")]] kernel kernel_flash_attn_ext_rows_dequant_t kernel_flash_attn_ext_rows_dequant<block_turbo4_0, QK_TURBO4/4, dequantize_turbo4_0_t4>;
 
 constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
 constant bool FC_flash_attn_ext_pad_has_rows [[function_constant(FC_FLASH_ATTN_EXT_PAD + 1)]];

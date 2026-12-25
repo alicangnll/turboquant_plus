@@ -67,13 +67,10 @@ const float turbo_centroids_3bit[8] = {
      0.021460f,  0.065717f,  0.117832f,  0.190685f
 };
 uint turbo_nearest(float v) {
-    return v < turbo_mid_3bit[0] ? 0u :
-           v < turbo_mid_3bit[1] ? 1u :
-           v < turbo_mid_3bit[2] ? 2u :
-           v < turbo_mid_3bit[3] ? 3u :
-           v < turbo_mid_3bit[4] ? 4u :
-           v < turbo_mid_3bit[5] ? 5u :
-           v < turbo_mid_3bit[6] ? 6u : 7u;
+    uint i = (v >= turbo_mid_3bit[3]) ? 4u : 0u;
+    i += (v >= turbo_mid_3bit[i + 1u]) ? 2u : 0u;
+    i += (v >= turbo_mid_3bit[i]) ? 1u : 0u;
+    return i;
 }
 float turbo_centroid(uint idx) {
     return turbo_centroids_3bit[idx];
@@ -82,9 +79,9 @@ float turbo_centroid(uint idx) {
 const float turbo_mid_2bit[3] = { -0.086728f, 0.0f, 0.086728f };
 const float turbo_centroids_2bit[4] = { -0.133462f, -0.039994f, 0.039994f, 0.133462f };
 uint turbo_nearest(float v) {
-    return v < turbo_mid_2bit[0] ? 0u :
-           v < turbo_mid_2bit[1] ? 1u :
-           v < turbo_mid_2bit[2] ? 2u : 3u;
+    uint i = (v >= turbo_mid_2bit[1]) ? 2u : 0u;
+    i += (v >= turbo_mid_2bit[i]) ? 1u : 0u;
+    return i;
 }
 float turbo_centroid(uint idx) {
     return turbo_centroids_2bit[idx];
@@ -103,14 +100,11 @@ const float turbo_centroids_4bit[16] = {
      0.068756f,  0.089527f,  0.117195f,  0.173926f
 };
 uint turbo_nearest(float v) {
-    return v < turbo_mid_4bit[ 0] ?  0u : v < turbo_mid_4bit[ 1] ?  1u :
-           v < turbo_mid_4bit[ 2] ?  2u : v < turbo_mid_4bit[ 3] ?  3u :
-           v < turbo_mid_4bit[ 4] ?  4u : v < turbo_mid_4bit[ 5] ?  5u :
-           v < turbo_mid_4bit[ 6] ?  6u : v < turbo_mid_4bit[ 7] ?  7u :
-           v < turbo_mid_4bit[ 8] ?  8u : v < turbo_mid_4bit[ 9] ?  9u :
-           v < turbo_mid_4bit[10] ? 10u : v < turbo_mid_4bit[11] ? 11u :
-           v < turbo_mid_4bit[12] ? 12u : v < turbo_mid_4bit[13] ? 13u :
-           v < turbo_mid_4bit[14] ? 14u : 15u;
+    uint i = (v >= turbo_mid_4bit[7]) ? 8u : 0u;
+    i += (v >= turbo_mid_4bit[i + 3u]) ? 4u : 0u;
+    i += (v >= turbo_mid_4bit[i + 1u]) ? 2u : 0u;
+    i += (v >= turbo_mid_4bit[i]) ? 1u : 0u;
+    return i;
 }
 float turbo_centroid(uint idx) {
     return turbo_centroids_4bit[idx];
@@ -126,8 +120,6 @@ uint dst_block_idx(uint blk_in_row, uint i1, uint i02, uint i03) {
 }
 
 shared float sx[128];
-shared float s_norm_sq;
-shared float warp_acc[4];
 
 void main() {
     // one workgroup = one 128-element group: flat group index over all rows
@@ -161,19 +153,18 @@ void main() {
     const float v = data_a[a_off + grp_in_row*128 + lid];
     const float v2 = v * v;
 
-    // reduction in shared memory (128 lanes)
-    warp_acc[lid] = v2;
+    // parallel tree reduction in shared memory (128 lanes)
+    sx[lid] = v2;
     barrier();
-    if (lid < 32) {
-        float total = 0.0;
-        for (uint i = 0; i < 128; ++i) {
-            total += warp_acc[i];
+    [[unroll]] for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            sx[lid] += sx[lid + s];
         }
-        s_norm_sq = total;
+        barrier();
     }
-    barrier();
-    const float grp_norm = sqrt(s_norm_sq);
+    const float grp_norm = sqrt(sx[0]);
     const float inv_norm = grp_norm > 1e-10 ? 1.0/grp_norm : 0.0;
+    barrier();
 
     // normalize + signs1
     float x = v * inv_norm * turbo_wht_s1[lid];
@@ -196,19 +187,19 @@ void main() {
     const uint idx = turbo_nearest(x);
     const float c = turbo_centroid(idx);
 
-    // reconstruction norm: sum of centroid^2 over all 128 elements
-    warp_acc[lid] = c * c;
+    // reconstruction norm: parallel tree reduction of centroid^2 over all 128 elements
     barrier();
-    if (lid < 32) {
-        float total = 0.0;
-        for (uint i = 0; i < 128; ++i) {
-            total += warp_acc[i];
+    sx[lid] = c * c;
+    barrier();
+    [[unroll]] for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            sx[lid] += sx[lid + s];
         }
-        s_norm_sq = total;
+        barrier();
     }
-    barrier();
-    const float recon_norm = sqrt(s_norm_sq);
+    const float recon_norm = sqrt(sx[0]);
     const float corrected_norm = recon_norm > 1e-10 ? grp_norm / recon_norm : grp_norm;
+    barrier();
 
     // destination: strides are in A_TYPE (block) units, i1 is the row index;
     // one 128-element block per group for all turbo types

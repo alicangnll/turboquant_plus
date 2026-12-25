@@ -429,6 +429,15 @@ typedef struct {
     uint64_t nb22;
 } ggml_metal_kargs_flash_attn_ext_rows;
 
+// gather and dequantize selected K or V cache rows directly into a contiguous F16 buffer
+typedef struct {
+    int32_t  ne11;      // number of rows per list (n_kv_rows)
+    int32_t  ne_12_2;   // number of K/V heads
+    int32_t  ne0;       // head dimension (DK or DV)
+    uint64_t nb1;       // row stride in source cache (bytes, ne13 = 1)
+    uint64_t nb2;       // head stride in source cache (bytes)
+} ggml_metal_kargs_flash_attn_ext_rows_dequant;
+
 typedef struct {
     int32_t  ne11;
     int32_t  ne_12_2; // assume K and V are same shape

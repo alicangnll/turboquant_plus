@@ -187,21 +187,20 @@ static void turbo_fwht_128_half4(thread half4 * v) {
 // 2-bit indices (4 centroids), no signs byte. Simpler than turbo3.
 // Block size 32, nl=2 for non-vec (32/16), nl=8 for vec (32/4).
 
-// Non-vec: 16 elements per call (il ∈ {0,1}), returns type4x4
+// Non-vec: 16 elements per call (il ∈ {0,1}), pure half4 arithmetic + single byte loads
 template <typename type4x4>
 void dequantize_turbo2_0(device const block_turbo2_0 * xb, short il, thread type4x4 & reg) {
-    const float norm_b = float(xb->norm);
-    const int off = il * 16;
-    float4x4 res;
+    const half norm_h = xb->norm;
+    const int base = il * 4;
+    half4x4 res;
     for (int g = 0; g < 4; g++) {
-        const int goff = off + g * 4;
-        const uint8_t qb = xb->qs[goff / 4];
-        res[g] = float4(
-            float(turbo_centroids_2bit_h[(qb      ) & 0x03]),
-            float(turbo_centroids_2bit_h[(qb >> 2) & 0x03]),
-            float(turbo_centroids_2bit_h[(qb >> 4) & 0x03]),
-            float(turbo_centroids_2bit_h[(qb >> 6)       ])
-        ) * norm_b;
+        const uint8_t qb = xb->qs[base + g];
+        res[g] = half4(
+            turbo_centroids_2bit_h[(qb     ) & 0x03],
+            turbo_centroids_2bit_h[(qb >> 2) & 0x03],
+            turbo_centroids_2bit_h[(qb >> 4) & 0x03],
+            turbo_centroids_2bit_h[(qb >> 6)       ]
+        ) * norm_h;
     }
     reg = (type4x4) res;
 }
@@ -236,29 +235,23 @@ void dequantize_turbo2_0_t4_k_nat(device const block_turbo2_0 * xb, short il, th
 // With QK_TURBO3=32: nl=2 for non-vec FA (32/16), nl=8 for vec FA (32/4).
 // Much less redundant work than block-128.
 
-// Optimized turbo3 dequant: batch byte reads, unrolled index extraction.
+// Optimized turbo3 dequant: 6 byte loads (down from 32) + pure half4 arithmetic.
 // Non-vec: 16 elements per call (il ∈ {0,1}), returns type4x4
 template <typename type4x4>
 void dequantize_turbo3_0(device const block_turbo3_0 * xb, short il, thread type4x4 & reg) {
-    const float norm_b = float(xb->norm);
-    const int off = il * 16;
-    float4x4 res;
+    const half norm_h = xb->norm;
+    const int qbase = il * 4;
+    const uint16_t s16 = (uint16_t) xb->signs[il * 2] | ((uint16_t) xb->signs[il * 2 + 1] << 8);
+    half4x4 res;
     for (int g = 0; g < 4; g++) {
-        const int j = off + g * 4;
-        const uint8_t q0 = (xb->qs[j/4] >> ((j%4)*2)) & 0x3;
-        const uint8_t s0 = (xb->signs[j/8] >> (j%8)) & 1;
-        const uint8_t q1 = (xb->qs[(j+1)/4] >> (((j+1)%4)*2)) & 0x3;
-        const uint8_t s1 = (xb->signs[(j+1)/8] >> ((j+1)%8)) & 1;
-        const uint8_t q2 = (xb->qs[(j+2)/4] >> (((j+2)%4)*2)) & 0x3;
-        const uint8_t s2 = (xb->signs[(j+2)/8] >> ((j+2)%8)) & 1;
-        const uint8_t q3 = (xb->qs[(j+3)/4] >> (((j+3)%4)*2)) & 0x3;
-        const uint8_t s3 = (xb->signs[(j+3)/8] >> ((j+3)%8)) & 1;
-        res[g] = float4(
-            float(turbo_centroids_3bit_h[q0 | (s0 << 2)]),
-            float(turbo_centroids_3bit_h[q1 | (s1 << 2)]),
-            float(turbo_centroids_3bit_h[q2 | (s2 << 2)]),
-            float(turbo_centroids_3bit_h[q3 | (s3 << 2)])
-        ) * norm_b;
+        const uint8_t qb = xb->qs[qbase + g];
+        const uint8_t sb = (uint8_t) (s16 >> (g * 4));
+        res[g] = half4(
+            turbo_centroids_3bit_h[((qb     ) & 0x3) | ((sb & 0x1) << 2)],
+            turbo_centroids_3bit_h[((qb >> 2) & 0x3) | ((sb & 0x2) << 1)],
+            turbo_centroids_3bit_h[((qb >> 4) & 0x3) | ((sb & 0x4)     )],
+            turbo_centroids_3bit_h[((qb >> 6)      ) | ((sb & 0x8) >> 1)]
+        ) * norm_h;
     }
     reg = (type4x4) res;
 }
@@ -305,19 +298,18 @@ static void turbo4_dequantize_full_block(device const block_turbo4_0 * xb, threa
 
 template <typename type4x4>
 void dequantize_turbo4_0(device const block_turbo4_0 * xb, short il, thread type4x4 & reg) {
-    const float norm = float(xb->norm);
-    const int off = il * 16;
-    float4x4 res;
+    const half norm_h = xb->norm;
+    const int base = il * 8;
+    half4x4 res;
     for (int g = 0; g < 4; g++) {
-        const int goff = off + g * 4;
-        const uint8_t qb0 = xb->qs[goff / 2];
-        const uint8_t qb1 = xb->qs[(goff + 2) / 2];
-        res[g] = float4(
-            float(turbo_centroids_4bit_h[(qb0     ) & 0xF]),
-            float(turbo_centroids_4bit_h[(qb0 >> 4) & 0xF]),
-            float(turbo_centroids_4bit_h[(qb1     ) & 0xF]),
-            float(turbo_centroids_4bit_h[(qb1 >> 4) & 0xF])
-        ) * norm;
+        const uint8_t qb0 = xb->qs[base + g * 2];
+        const uint8_t qb1 = xb->qs[base + g * 2 + 1];
+        res[g] = half4(
+            turbo_centroids_4bit_h[(qb0     ) & 0xF],
+            turbo_centroids_4bit_h[(qb0 >> 4) & 0xF],
+            turbo_centroids_4bit_h[(qb1     ) & 0xF],
+            turbo_centroids_4bit_h[(qb1 >> 4) & 0xF]
+        ) * norm_h;
     }
     reg = (type4x4) res;
 }
