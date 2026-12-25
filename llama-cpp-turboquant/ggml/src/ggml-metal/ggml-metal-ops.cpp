@@ -3570,12 +3570,6 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
         return type;
     }
 
-    // TurboQuant KV uses its dedicated FA kernels (both vec and non-vec) directly on the
-    // quantized cache; never route it through the generic F16 dequant pass.
-    if (type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0) {
-        return type;
-    }
-
     const bool has_rows = op->src[5] != nullptr;
     const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op);
 
@@ -3603,6 +3597,9 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_TURBO2_0:
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO4_0:
             return GGML_TYPE_F16;
         default:
             return type;
@@ -3611,6 +3608,10 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
 
 static bool ggml_metal_op_flash_attn_ext_dequant_kv(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (ggml_metal_op_flash_attn_ext_use_vec(op) || ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+        return false;
+    }
 
     return ggml_metal_op_flash_attn_ext_kv_type(op) == GGML_TYPE_F16 &&
         (ggml_is_quantized(op->src[1]->type) || ggml_is_quantized(op->src[2]->type));
@@ -3652,9 +3653,18 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
     uint64_t nb11_pad = nb11;
     uint64_t nb21_pad = nb21;
 
-    if (rows_gather || dequant_kv) {
+    if (rows_gather) {
         nb11_pad = ggml_row_size(kv_type, ne10);
         nb21_pad = ggml_row_size(kv_type, v_is_view_of_k ? ne10 : ne20);
+    } else if (dequant_kv) {
+        if (ggml_is_quantized(op->src[1]->type)) {
+            nb11_pad = ggml_row_size(kv_type, ne10);
+        }
+        if (v_is_view_of_k) {
+            nb21_pad = nb11_pad;
+        } else if (ggml_is_quantized(op->src[2]->type)) {
+            nb21_pad = ggml_row_size(kv_type, ne20);
+        }
     }
 
     const int64_t n_kv_pad = has_rows ? ne03 : ne13;
@@ -3761,8 +3771,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
 
     const ggml_type ktype = op->src[1]->type;
     const ggml_type vtype = op->src[2]->type;
-    const bool k_quant = ggml_is_quantized(ktype) && ktype != GGML_TYPE_TURBO2_0 && ktype != GGML_TYPE_TURBO3_0 && ktype != GGML_TYPE_TURBO4_0;
-    const bool v_quant = ggml_is_quantized(vtype) && vtype != GGML_TYPE_TURBO2_0 && vtype != GGML_TYPE_TURBO3_0 && vtype != GGML_TYPE_TURBO4_0;
+    const bool k_quant = ggml_is_quantized(ktype);
+    const bool v_quant = ggml_is_quantized(vtype);
     if (!k_quant && !v_quant) {
         return 0;
     }
@@ -3776,7 +3786,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
 
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
-    const size_t k_size = ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
+    const size_t k_size = k_quant ? ggml_metal_op_flash_attn_ext_kv_f16_k_size(op) : 0;
 
     // when V is a view of K, the dequantized V is a view of the dequantized K
     const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
@@ -3784,7 +3794,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
         return k_size;
     }
 
-    const size_t v_size = GGML_PAD(sizeof(ggml_fp16_t)*(size_t) ne20*ne21*ne22*ne23, 16);
+    const size_t v_size = v_quant ? GGML_PAD(sizeof(ggml_fp16_t)*(size_t) ne20*ne21*ne22*ne23, 16) : 0;
 
     return k_size + v_size;
 }
@@ -3985,15 +3995,19 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     if (dequant_kv) {
         assert(ggml_metal_op_flash_attn_ext_extra_kv_f16(op) != 0);
 
+        const bool k_quant = ggml_is_quantized(op->src[1]->type);
+        const bool v_quant = ggml_is_quantized(op->src[2]->type);
         const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
 
         ggml_metal_buffer_id bid_v_f16 = bid_kv_f16;
-        bid_v_f16.offs += ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
+        if (k_quant) {
+            bid_v_f16.offs += ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
+        }
 
         const int nth = 256;
 
         // K (skip when K is f16: the dequant pass only handles quantized types)
-        if (ggml_is_quantized(op->src[1]->type)) {
+        if (k_quant) {
             const int64_t nblocks1_64 = (ne10/ggml_blck_size(op->src[1]->type))*(int64_t) ne11*ne12*ne13;
             GGML_ASSERT(nblocks1_64 <= INT32_MAX);
             const int32_t nblocks1 = nblocks1_64;
@@ -4020,8 +4034,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks1 + nth - 1)/nth, 1, 1, nth, 1, 1);
         }
 
-        // V (skip when V is a view of K: the dequantized V is a view of the dequantized K)
-        if (!v_is_view_of_k) {
+        // V (skip when V is a view of K or already F16)
+        if (!v_is_view_of_k && v_quant) {
             const int64_t nblocks2_64 = (ne20/ggml_blck_size(op->src[2]->type))*(int64_t) ne21*ne22*ne23;
             GGML_ASSERT(nblocks2_64 <= INT32_MAX);
             const int32_t nblocks2 = nblocks2_64;
@@ -4052,22 +4066,27 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // the pad and attention kernels read the dequantized KV
         ggml_metal_op_concurrency_reset(ctx);
 
-        bid_k = bid_kv_f16;
-        bid_v = v_is_view_of_k ? bid_k : bid_v_f16;
+        if (k_quant) {
+            bid_k = bid_kv_f16;
 
-        // contiguous F16 layout of the dequantized K
-        nb10_attn = sizeof(ggml_fp16_t);
-        nb11_attn = nb10_attn*ne10;
-        nb12_attn = nb11_attn*ne11;
-        nb13_attn = nb12_attn*ne12;
+            // contiguous F16 layout of the dequantized K
+            nb10_attn = sizeof(ggml_fp16_t);
+            nb11_attn = nb10_attn*ne10;
+            nb12_attn = nb11_attn*ne11;
+            nb13_attn = nb12_attn*ne12;
+        }
 
         // if V is a view of K, the dequantized V is read from the dequantized K with K's strides
         if (v_is_view_of_k) {
+            bid_v = bid_k;
+
             nb20_attn = nb10_attn;
             nb21_attn = nb11_attn;
             nb22_attn = nb12_attn;
             nb23_attn = nb13_attn;
-        } else {
+        } else if (v_quant) {
+            bid_v = bid_v_f16;
+
             // contiguous F16 layout of the dequantized V
             nb20_attn = sizeof(ggml_fp16_t);
             nb21_attn = nb20_attn*ne20;

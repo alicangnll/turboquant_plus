@@ -19,6 +19,12 @@
 #include <assert.h>
 #include <stdlib.h>
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 /* Global: WHT group size for CPU quantize path (set by CPU SET_ROWS handler) */
 #if defined(__GNUC__)
 __attribute__ ((visibility ("default")))
@@ -52,7 +58,8 @@ static const float CENTROIDS_3BIT[8] = {
      0.021460f,  0.065717f,  0.117832f,  0.190685f
 };
 
-/* ---------- rotation matrix (lazy init) ---------- */
+/* ---------- rotation / QJL matrices (only needed for legacy !TURBO4_USE_4BIT) ---------- */
+#if !TURBO4_USE_4BIT
 
 static float turbo_rotation[TURBO_D * TURBO_D];
 static float turbo_rotation_t[TURBO_D * TURBO_D]; /* transpose */
@@ -166,47 +173,45 @@ static void matvec(const float * M, const float * x, float * y, int d) {
         y[i] = sum;
     }
 }
+#endif /* !TURBO4_USE_4BIT */
 
-/* ---------- nearest centroid ---------- */
+/* ---------- nearest centroid (branchless binary search) ---------- */
 
-static int nearest_centroid_2bit(float val) {
-    /* Binary search on midpoints: {-0.133, -0.040, 0.040, 0.133} */
-    if (val < -0.086728f) return 0;       /* midpoint(-0.133, -0.040) */
-    if (val <  0.000000f) return 1;       /* midpoint(-0.040, 0.040) */
-    if (val <  0.086728f) return 2;       /* midpoint(0.040, 0.133) */
-    return 3;
+static inline int nearest_centroid_2bit(float val) {
+    /* 4 centroids, midpoints {-0.086728, 0.0, 0.086728} */
+    return (val >= -0.086728f) + (val >= 0.0f) + (val >= 0.086728f);
 }
 
-static int nearest_centroid_3bit(float val) {
-    /* 8 centroids, find nearest via midpoints */
-    if (val < -0.154259f) return 0;
-    if (val < -0.091775f) return 1;
-    if (val < -0.043589f) return 2;
-    if (val <  0.000000f) return 3;
-    if (val <  0.043589f) return 4;
-    if (val <  0.091775f) return 5;
-    if (val <  0.154259f) return 6;
-    return 7;
+static inline int nearest_centroid_3bit(float val) {
+    /* 8 centroids: 3-step binary search */
+    if (val < 0.0f) {
+        if (val < -0.091775f) return (val < -0.154259f) ? 0 : 1;
+        return (val < -0.043589f) ? 2 : 3;
+    } else {
+        if (val < 0.091775f) return (val < 0.043589f) ? 4 : 5;
+        return (val < 0.154259f) ? 6 : 7;
+    }
 }
 
-static int nearest_centroid_4bit(float val) {
-    /* 16 centroids, optimal for N(0, 1/sqrt(128)), find nearest via midpoints */
-    if (val < -0.145560f) return 0;
-    if (val < -0.103361f) return 1;
-    if (val < -0.079142f) return 2;
-    if (val < -0.060009f) return 3;
-    if (val < -0.043430f) return 4;
-    if (val < -0.028293f) return 5;
-    if (val < -0.013963f) return 6;
-    if (val <  0.000000f) return 7;
-    if (val <  0.013963f) return 8;
-    if (val <  0.028293f) return 9;
-    if (val <  0.043430f) return 10;
-    if (val <  0.060009f) return 11;
-    if (val <  0.079142f) return 12;
-    if (val <  0.103361f) return 13;
-    if (val <  0.145560f) return 14;
-    return 15;
+static inline int nearest_centroid_4bit(float val) {
+    /* 16 centroids: 4-step binary search */
+    if (val < 0.0f) {
+        if (val < -0.060009f) {
+            if (val < -0.103361f) return (val < -0.145560f) ? 0 : 1;
+            return (val < -0.079142f) ? 2 : 3;
+        } else {
+            if (val < -0.028293f) return (val < -0.043430f) ? 4 : 5;
+            return (val < -0.013963f) ? 6 : 7;
+        }
+    } else {
+        if (val < 0.060009f) {
+            if (val < 0.028293f) return (val < 0.013963f) ? 8 : 9;
+            return (val < 0.043430f) ? 10 : 11;
+        } else {
+            if (val < 0.103361f) return (val < 0.079142f) ? 12 : 13;
+            return (val < 0.145560f) ? 14 : 15;
+        }
+    }
 }
 
 /* ---------- WHT sign arrays (must match CUDA/Metal, seed=42) ---------- */
@@ -225,18 +230,73 @@ static const float turbo_cpu_s2[128] = {
     1,-1,1,1,1,-1,-1,1,-1,1,-1,1,1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,-1,-1,1,-1
 };
 
-/* ---------- CPU forward WHT (in-place, group_size elements) ---------- */
+/* ---------- CPU forward WHT (in-place, SIMD-accelerated for 64/128) ---------- */
 
-static void turbo_cpu_fwht(float * x, int group_size) {
+static void turbo_cpu_fwht(float * GGML_RESTRICT x, int group_size) {
     const float * s1 = turbo_cpu_s1;
     const float * s2 = turbo_cpu_s2;
     const float inv_sqrt = (group_size == 128) ? 0.08838834764831845f : 0.125f;
 
-    // signs1
-    for (int i = 0; i < group_size; i++) x[i] *= s1[i];
+    /* signs1 + first two butterfly stages (h=1, h=2) fused per 4 elements */
+    for (int i = 0; i < group_size; i += 4) {
+        const float x0 = x[i + 0] * s1[i + 0];
+        const float x1 = x[i + 1] * s1[i + 1];
+        const float x2 = x[i + 2] * s1[i + 2];
+        const float x3 = x[i + 3] * s1[i + 3];
+        const float a0 = x0 + x1;
+        const float a1 = x0 - x1;
+        const float a2 = x2 + x3;
+        const float a3 = x2 - x3;
+        x[i + 0] = a0 + a2;
+        x[i + 1] = a1 + a3;
+        x[i + 2] = a0 - a2;
+        x[i + 3] = a1 - a3;
+    }
 
-    // butterfly stages
-    for (int h = 1; h < group_size; h *= 2) {
+    /* remaining butterfly stages (h >= 4) */
+#if defined(__AVX2__)
+    /* h = 4 */
+    for (int i = 0; i < group_size; i += 8) {
+        __m128 lo = _mm_loadu_ps(x + i);
+        __m128 hi = _mm_loadu_ps(x + i + 4);
+        _mm_storeu_ps(x + i,     _mm_add_ps(lo, hi));
+        _mm_storeu_ps(x + i + 4, _mm_sub_ps(lo, hi));
+    }
+    for (int h = 8; h < group_size; h *= 2) {
+        for (int i = 0; i < group_size; i += h * 2) {
+            for (int j = i; j < i + h; j += 8) {
+                __m256 a = _mm256_loadu_ps(x + j);
+                __m256 b = _mm256_loadu_ps(x + j + h);
+                _mm256_storeu_ps(x + j,     _mm256_add_ps(a, b));
+                _mm256_storeu_ps(x + j + h, _mm256_sub_ps(a, b));
+            }
+        }
+    }
+    const __m256 vscale = _mm256_set1_ps(inv_sqrt);
+    for (int i = 0; i < group_size; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vs = _mm256_mul_ps(vscale, _mm256_loadu_ps(s2 + i));
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(vx, vs));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    for (int h = 4; h < group_size; h *= 2) {
+        for (int i = 0; i < group_size; i += h * 2) {
+            for (int j = i; j < i + h; j += 4) {
+                float32x4_t a = vld1q_f32(x + j);
+                float32x4_t b = vld1q_f32(x + j + h);
+                vst1q_f32(x + j,     vaddq_f32(a, b));
+                vst1q_f32(x + j + h, vsubq_f32(a, b));
+            }
+        }
+    }
+    const float32x4_t vscale = vdupq_n_f32(inv_sqrt);
+    for (int i = 0; i < group_size; i += 4) {
+        float32x4_t vx = vld1q_f32(x + i);
+        float32x4_t vs = vmulq_f32(vscale, vld1q_f32(s2 + i));
+        vst1q_f32(x + i, vmulq_f32(vx, vs));
+    }
+#else
+    for (int h = 4; h < group_size; h *= 2) {
         for (int i = 0; i < group_size; i += h * 2) {
             for (int j = i; j < i + h; j++) {
                 float a = x[j], b = x[j + h];
@@ -245,9 +305,54 @@ static void turbo_cpu_fwht(float * x, int group_size) {
             }
         }
     }
-
-    // normalize + signs2
     for (int i = 0; i < group_size; i++) x[i] *= inv_sqrt * s2[i];
+#endif
+}
+
+/* SIMD helper: compute L2 norm of src[0..n-1] and write normalized values into dst[0..n-1] */
+static inline float turbo_cpu_l2_normalize(const float * GGML_RESTRICT src, float * GGML_RESTRICT dst, int n) {
+    float norm_sq = 0.0f;
+#if defined(__AVX2__)
+    __m256 vacc = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 8) {
+        __m256 v = _mm256_loadu_ps(src + i);
+        vacc = _mm256_add_ps(vacc, _mm256_mul_ps(v, v));
+    }
+    __m128 hi = _mm256_extractf128_ps(vacc, 1);
+    __m128 lo = _mm256_castps256_ps128(vacc);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    s4 = _mm_hadd_ps(s4, s4);
+    s4 = _mm_hadd_ps(s4, s4);
+    norm_sq = _mm_cvtss_f32(s4);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int i = 0; i < n; i += 8) {
+        float32x4_t v0 = vld1q_f32(src + i + 0);
+        float32x4_t v1 = vld1q_f32(src + i + 4);
+        acc0 = vfmaq_f32(acc0, v0, v0);
+        acc1 = vfmaq_f32(acc1, v1, v1);
+    }
+    norm_sq = vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    for (int i = 0; i < n; i++) norm_sq += src[i] * src[i];
+#endif
+    const float norm = sqrtf(norm_sq);
+    const float inv_norm = (norm > 1e-10f) ? 1.0f / norm : 0.0f;
+#if defined(__AVX2__)
+    const __m256 vinv = _mm256_set1_ps(inv_norm);
+    for (int i = 0; i < n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(src + i), vinv));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const float32x4_t vinv = vdupq_n_f32(inv_norm);
+    for (int i = 0; i < n; i += 4) {
+        vst1q_f32(dst + i, vmulq_f32(vld1q_f32(src + i), vinv));
+    }
+#else
+    for (int i = 0; i < n; i++) dst[i] = src[i] * inv_norm;
+#endif
+    return norm;
 }
 
 /* ---------- TURBO3_0: 3-bit PolarQuant with WHT rotation ---------- */
@@ -272,18 +377,9 @@ void quantize_row_turbo3_0_ref(const float * GGML_RESTRICT x, block_turbo3_0 * G
         const float * grp_src = x + g * group_size;
         block_turbo3_0 * grp_dst = y + g * blocks_per_group;
 
-        // 1. L2 norm over the group
-        float norm_sq = 0.0f;
+        // 1-2. L2 norm + normalize (SIMD)
         float buf[128];  // max group_size
-        for (int j = 0; j < group_size; j++) {
-            buf[j] = grp_src[j];
-            norm_sq += buf[j] * buf[j];
-        }
-        float grp_norm = sqrtf(norm_sq);
-        float inv_norm = (grp_norm > 1e-10f) ? 1.0f / grp_norm : 0.0f;
-
-        // 2. Normalize
-        for (int j = 0; j < group_size; j++) buf[j] *= inv_norm;
+        const float grp_norm = turbo_cpu_l2_normalize(grp_src, buf, group_size);
 
         // 3. Forward WHT rotation
         turbo_cpu_fwht(buf, group_size);
@@ -367,18 +463,9 @@ void quantize_row_turbo2_0_ref(const float * GGML_RESTRICT x, block_turbo2_0 * G
         const float * grp_src = x + g * group_size;
         block_turbo2_0 * grp_dst = y + g * blocks_per_group;
 
-        /* 1. L2 norm over the group */
-        float norm_sq = 0.0f;
+        /* 1-2. L2 norm + normalize (SIMD) */
         float buf[128];
-        for (int j = 0; j < group_size; j++) {
-            buf[j] = grp_src[j];
-            norm_sq += buf[j] * buf[j];
-        }
-        float grp_norm = sqrtf(norm_sq);
-        float inv_norm = (grp_norm > 1e-10f) ? 1.0f / grp_norm : 0.0f;
-
-        /* 2. Normalize */
-        for (int j = 0; j < group_size; j++) buf[j] *= inv_norm;
+        const float grp_norm = turbo_cpu_l2_normalize(grp_src, buf, group_size);
 
         /* 3. Forward WHT rotation */
         turbo_cpu_fwht(buf, group_size);
@@ -438,8 +525,10 @@ size_t quantize_turbo2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
 /* ---------- TURBO4_0: 3-bit PolarQuant + 1-bit QJL ---------- */
 
 void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * GGML_RESTRICT y, int64_t k) {
+#if !TURBO4_USE_4BIT
     turbo_init_rotation();
     turbo_init_qjl();
+#endif
 
     assert(k % QK_TURBO4 == 0);
     const int nb = k / QK_TURBO4;
@@ -448,23 +537,17 @@ void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * G
     for (int block = 0; block < nb; block++) {
         const float * src = x + block * d;
 
-        /* Step 1: Extract norm */
-        float norm_sq = 0.0f;
-        for (int i = 0; i < d; i++) norm_sq += src[i] * src[i];
-        float norm = sqrtf(norm_sq);
-
-        /* Normalize */
+        /* Step 1: Extract norm + normalize (SIMD) */
+        float rotated[TURBO_D];
+#if !TURBO4_USE_4BIT
         float normalized[TURBO_D];
-        if (norm > 1e-10f) {
-            const float inv = 1.0f / norm;
-            for (int i = 0; i < d; i++) normalized[i] = src[i] * inv;
-        } else {
-            memset(normalized, 0, d * sizeof(float));
-        }
+        const float norm = turbo_cpu_l2_normalize(src, normalized, d);
+        memcpy(rotated, normalized, d * sizeof(float));
+#else
+        const float norm = turbo_cpu_l2_normalize(src, rotated, d);
+#endif
 
         /* Step 2: Forward WHT rotation */
-        float rotated[TURBO_D];
-        memcpy(rotated, normalized, d * sizeof(float));
         turbo_cpu_fwht(rotated, d);
 
 #if TURBO4_USE_4BIT
@@ -549,7 +632,9 @@ void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * G
 }
 
 void dequantize_row_turbo4_0(const block_turbo4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+#if !TURBO4_USE_4BIT
     turbo_init_rotation();
+#endif
 
     assert(k % QK_TURBO4 == 0);
     const int nb = k / QK_TURBO4;

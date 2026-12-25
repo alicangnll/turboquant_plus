@@ -1088,18 +1088,25 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // the vec kernel cases with an indexed bias are selected above
     const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
-    // TurboQuant+ types require VEC path (MMA/WMMA kernels have no turbo dequant):
+    // TurboQuant+ types: keep fused VEC kernel for small-batch decode when a compiled VEC
+    // instance exists; let prefill (Q->ne[1] > 2) and non-VEC shapes fall through to
+    // Tensor Core MMA_F16 / TILE, which convert K/V to F16 in the rotated domain via convert.cu.
     const bool K_is_turbo = K->type == GGML_TYPE_TURBO2_0 || K->type == GGML_TYPE_TURBO3_0 || K->type == GGML_TYPE_TURBO4_0;
     const bool V_is_turbo = V->type == GGML_TYPE_TURBO2_0 || V->type == GGML_TYPE_TURBO3_0 || V->type == GGML_TYPE_TURBO4_0;
     if (K_is_turbo || V_is_turbo) {
-        // turbo3/turbo2 VEC kernels are instantiated for D in {64, 128, 256}
-        if (K_is_turbo && K->ne[0] % 64 != 0) {
+        if (K_is_turbo && K->ne[0] % ggml_blck_size(K->type) != 0) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        if (V_is_turbo && V->ne[0] % 64 != 0) {
+        if (V_is_turbo && V->ne[0] % ggml_blck_size(V->type) != 0) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        return can_use_vector_kernel ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+        if (K->ne[0] == 640) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if (can_use_vector_kernel && !kv_rows && Q->ne[1] <= 2 &&
+            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
     }
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows

@@ -4184,53 +4184,285 @@ void ggml_cpu_init(void) {
     ggml_critical_section_end();
 }
 
-// TurboQuant3 vec_dot: dequantize turbo3 block to f32, then dot with f32 operand.
-// Used by CPU flash attention for models with D not supported by CUDA FA (e.g. D=192).
+// Fused TurboQuant vec_dot kernels (zero temp buffer, norm factored outside block dot,
+// ARM NEON and x86 AVX2+FMA vectorized). Centroids must stay identical to ggml-turbo-quant.c.
+static const float TURBO_DOT_CENTROIDS_2BIT[4] = {
+    -0.133462f, -0.039994f, 0.039994f, 0.133462f
+};
+
+static const float TURBO_DOT_CENTROIDS_3BIT[8] = {
+    -0.190685f, -0.117832f, -0.065717f, -0.021460f,
+     0.021460f,  0.065717f,  0.117832f,  0.190685f
+};
+
+#if TURBO4_USE_4BIT
+static const float TURBO_DOT_CENTROIDS_4BIT[16] = {
+    -0.173926f, -0.117195f, -0.089527f, -0.068756f,
+    -0.051262f, -0.035597f, -0.020989f, -0.006938f,
+     0.006938f,  0.020989f,  0.035597f,  0.051262f,
+     0.068756f,  0.089527f,  0.117195f,  0.173926f
+};
+#endif
+
+static inline float ggml_turbo_hsum_f32_8(
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 v
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+        float32x4_t v0, float32x4_t v1
+#else
+        float s0, float s1
+#endif
+) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_hadd_ps(sum, sum);
+    sum = _mm_hadd_ps(sum, sum);
+    return _mm_cvtss_f32(sum);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    return vaddvq_f32(vaddq_f32(v0, v1));
+#else
+    return s0 + s1;
+#endif
+}
+
 static void ggml_vec_dot_turbo3_0_f32(int n, float * GGML_RESTRICT s, size_t bs,
-                                       const void * GGML_RESTRICT vx, size_t bx,
-                                       const void * GGML_RESTRICT vy, size_t by, int nrc) {
+                                      const void * GGML_RESTRICT vx, size_t bx,
+                                      const void * GGML_RESTRICT vy, size_t by, int nrc) {
     GGML_ASSERT(nrc == 1);
+    GGML_ASSERT(n % QK_TURBO3 == 0);
     GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_UNUSED(nrc);
 
-    // Dequantize turbo3 to f32 temp buffer, then dot
-    float tmp[4096];  // max head_dim
-    GGML_ASSERT(n <= 4096);
-    ggml_get_type_traits(GGML_TYPE_TURBO3_0)->to_float(vx, tmp, n);
+    const block_turbo3_0 * GGML_RESTRICT x = (const block_turbo3_0 *) vx;
+    const float * GGML_RESTRICT y = (const float *) vy;
+    const int nb = n / QK_TURBO3;
 
-    const float * y = (const float *)vy;
-    float sum = 0.0f;
-    for (int i = 0; i < n; i++) {
-        sum += tmp[i] * y[i];
+    float total = 0.0f;
+    for (int ib = 0; ib < nb; ib++) {
+        const float norm = GGML_CPU_FP16_TO_FP32(x[ib].norm);
+        const uint8_t * GGML_RESTRICT qs = x[ib].qs;
+        const uint8_t * GGML_RESTRICT sg = x[ib].signs;
+        const float * GGML_RESTRICT yb = y + ib * QK_TURBO3;
+
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 acc = _mm256_setzero_ps();
+        for (int g = 0; g < QK_TURBO3 / 8; g++) {
+            const uint8_t q0 = qs[2 * g + 0];
+            const uint8_t q1 = qs[2 * g + 1];
+            const uint8_t s8 = sg[g];
+            const __m256 cv = _mm256_set_ps(
+                TURBO_DOT_CENTROIDS_3BIT[((q1 >> 6) & 3) | (((s8 >> 7) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q1 >> 4) & 3) | (((s8 >> 6) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q1 >> 2) & 3) | (((s8 >> 5) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q1 >> 0) & 3) | (((s8 >> 4) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q0 >> 6) & 3) | (((s8 >> 3) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q0 >> 4) & 3) | (((s8 >> 2) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q0 >> 2) & 3) | (((s8 >> 1) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q0 >> 0) & 3) | (((s8 >> 0) & 1) << 2)]
+            );
+            acc = _mm256_fmadd_ps(cv, _mm256_loadu_ps(yb + 8 * g), acc);
+        }
+        total += norm * ggml_turbo_hsum_f32_8(acc);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        for (int g = 0; g < QK_TURBO3 / 8; g++) {
+            const uint8_t q0 = qs[2 * g + 0];
+            const uint8_t q1 = qs[2 * g + 1];
+            const uint8_t s8 = sg[g];
+            const float c0[4] = {
+                TURBO_DOT_CENTROIDS_3BIT[((q0 >> 0) & 3) | (((s8 >> 0) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q0 >> 2) & 3) | (((s8 >> 1) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q0 >> 4) & 3) | (((s8 >> 2) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q0 >> 6) & 3) | (((s8 >> 3) & 1) << 2)]
+            };
+            const float c1[4] = {
+                TURBO_DOT_CENTROIDS_3BIT[((q1 >> 0) & 3) | (((s8 >> 4) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q1 >> 2) & 3) | (((s8 >> 5) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q1 >> 4) & 3) | (((s8 >> 6) & 1) << 2)],
+                TURBO_DOT_CENTROIDS_3BIT[((q1 >> 6) & 3) | (((s8 >> 7) & 1) << 2)]
+            };
+            acc0 = vfmaq_f32(acc0, vld1q_f32(c0), vld1q_f32(yb + 8 * g + 0));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(c1), vld1q_f32(yb + 8 * g + 4));
+        }
+        total += norm * ggml_turbo_hsum_f32_8(acc0, acc1);
+#else
+        float bsum0 = 0.0f, bsum1 = 0.0f;
+        for (int g = 0; g < QK_TURBO3 / 8; g++) {
+            const uint8_t q0 = qs[2 * g + 0];
+            const uint8_t q1 = qs[2 * g + 1];
+            const uint8_t s8 = sg[g];
+            const float * yg = yb + 8 * g;
+            bsum0 += TURBO_DOT_CENTROIDS_3BIT[((q0 >> 0) & 3) | (((s8 >> 0) & 1) << 2)] * yg[0]
+                   + TURBO_DOT_CENTROIDS_3BIT[((q0 >> 2) & 3) | (((s8 >> 1) & 1) << 2)] * yg[1]
+                   + TURBO_DOT_CENTROIDS_3BIT[((q0 >> 4) & 3) | (((s8 >> 2) & 1) << 2)] * yg[2]
+                   + TURBO_DOT_CENTROIDS_3BIT[((q0 >> 6) & 3) | (((s8 >> 3) & 1) << 2)] * yg[3];
+            bsum1 += TURBO_DOT_CENTROIDS_3BIT[((q1 >> 0) & 3) | (((s8 >> 4) & 1) << 2)] * yg[4]
+                   + TURBO_DOT_CENTROIDS_3BIT[((q1 >> 2) & 3) | (((s8 >> 5) & 1) << 2)] * yg[5]
+                   + TURBO_DOT_CENTROIDS_3BIT[((q1 >> 4) & 3) | (((s8 >> 6) & 1) << 2)] * yg[6]
+                   + TURBO_DOT_CENTROIDS_3BIT[((q1 >> 6) & 3) | (((s8 >> 7) & 1) << 2)] * yg[7];
+        }
+        total += norm * ggml_turbo_hsum_f32_8(bsum0, bsum1);
+#endif
     }
-    *s = sum;
+    *s = total;
 }
 
-// TurboQuant2 vec_dot: dequantize turbo2 block to f32, then dot with f32 operand.
 static void ggml_vec_dot_turbo2_0_f32(int n, float * GGML_RESTRICT s, size_t bs,
-                                       const void * GGML_RESTRICT vx, size_t bx,
-                                       const void * GGML_RESTRICT vy, size_t by, int nrc) {
+                                      const void * GGML_RESTRICT vx, size_t bx,
+                                      const void * GGML_RESTRICT vy, size_t by, int nrc) {
     GGML_ASSERT(nrc == 1);
+    GGML_ASSERT(n % QK_TURBO2 == 0);
     GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_UNUSED(nrc);
 
-    float tmp[4096];
-    GGML_ASSERT(n <= 4096);
-    ggml_get_type_traits(GGML_TYPE_TURBO2_0)->to_float(vx, tmp, n);
+    const block_turbo2_0 * GGML_RESTRICT x = (const block_turbo2_0 *) vx;
+    const float * GGML_RESTRICT y = (const float *) vy;
+    const int nb = n / QK_TURBO2;
 
-    const float * y = (const float *)vy;
-    float sum = 0.0f;
-    for (int i = 0; i < n; i++) {
-        sum += tmp[i] * y[i];
+    float total = 0.0f;
+    for (int ib = 0; ib < nb; ib++) {
+        const float norm = GGML_CPU_FP16_TO_FP32(x[ib].norm);
+        const uint8_t * GGML_RESTRICT qs = x[ib].qs;
+        const float * GGML_RESTRICT yb = y + ib * QK_TURBO2;
+
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 acc = _mm256_setzero_ps();
+        for (int g = 0; g < QK_TURBO2 / 8; g++) {
+            const uint8_t q0 = qs[2 * g + 0];
+            const uint8_t q1 = qs[2 * g + 1];
+            const __m256 cv = _mm256_set_ps(
+                TURBO_DOT_CENTROIDS_2BIT[(q1 >> 6) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q1 >> 4) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q1 >> 2) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q1 >> 0) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q0 >> 6) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q0 >> 4) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q0 >> 2) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q0 >> 0) & 3]
+            );
+            acc = _mm256_fmadd_ps(cv, _mm256_loadu_ps(yb + 8 * g), acc);
+        }
+        total += norm * ggml_turbo_hsum_f32_8(acc);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        for (int g = 0; g < QK_TURBO2 / 8; g++) {
+            const uint8_t q0 = qs[2 * g + 0];
+            const uint8_t q1 = qs[2 * g + 1];
+            const float c0[4] = {
+                TURBO_DOT_CENTROIDS_2BIT[(q0 >> 0) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q0 >> 2) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q0 >> 4) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q0 >> 6) & 3]
+            };
+            const float c1[4] = {
+                TURBO_DOT_CENTROIDS_2BIT[(q1 >> 0) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q1 >> 2) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q1 >> 4) & 3],
+                TURBO_DOT_CENTROIDS_2BIT[(q1 >> 6) & 3]
+            };
+            acc0 = vfmaq_f32(acc0, vld1q_f32(c0), vld1q_f32(yb + 8 * g + 0));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(c1), vld1q_f32(yb + 8 * g + 4));
+        }
+        total += norm * ggml_turbo_hsum_f32_8(acc0, acc1);
+#else
+        float bsum0 = 0.0f, bsum1 = 0.0f;
+        for (int g = 0; g < QK_TURBO2 / 8; g++) {
+            const uint8_t q0 = qs[2 * g + 0];
+            const uint8_t q1 = qs[2 * g + 1];
+            const float * yg = yb + 8 * g;
+            bsum0 += TURBO_DOT_CENTROIDS_2BIT[(q0 >> 0) & 3] * yg[0]
+                   + TURBO_DOT_CENTROIDS_2BIT[(q0 >> 2) & 3] * yg[1]
+                   + TURBO_DOT_CENTROIDS_2BIT[(q0 >> 4) & 3] * yg[2]
+                   + TURBO_DOT_CENTROIDS_2BIT[(q0 >> 6) & 3] * yg[3];
+            bsum1 += TURBO_DOT_CENTROIDS_2BIT[(q1 >> 0) & 3] * yg[4]
+                   + TURBO_DOT_CENTROIDS_2BIT[(q1 >> 2) & 3] * yg[5]
+                   + TURBO_DOT_CENTROIDS_2BIT[(q1 >> 4) & 3] * yg[6]
+                   + TURBO_DOT_CENTROIDS_2BIT[(q1 >> 6) & 3] * yg[7];
+        }
+        total += norm * ggml_turbo_hsum_f32_8(bsum0, bsum1);
+#endif
     }
-    *s = sum;
+    *s = total;
 }
 
-// TurboQuant4 vec_dot: dequantize turbo4 block to f32, then dot with f32 operand.
 static void ggml_vec_dot_turbo4_0_f32(int n, float * GGML_RESTRICT s, size_t bs,
-                                       const void * GGML_RESTRICT vx, size_t bx,
-                                       const void * GGML_RESTRICT vy, size_t by, int nrc) {
+                                      const void * GGML_RESTRICT vx, size_t bx,
+                                      const void * GGML_RESTRICT vy, size_t by, int nrc) {
     GGML_ASSERT(nrc == 1);
+    GGML_ASSERT(n % QK_TURBO4 == 0);
     GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_UNUSED(nrc);
 
+#if TURBO4_USE_4BIT
+    const block_turbo4_0 * GGML_RESTRICT x = (const block_turbo4_0 *) vx;
+    const float * GGML_RESTRICT y = (const float *) vy;
+    const int nb = n / QK_TURBO4;
+
+    float total = 0.0f;
+    for (int ib = 0; ib < nb; ib++) {
+        const float norm = GGML_CPU_FP16_TO_FP32(x[ib].norm);
+        const uint8_t * GGML_RESTRICT qs = x[ib].qs;
+        const float * GGML_RESTRICT yb = y + ib * QK_TURBO4;
+
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 acc = _mm256_setzero_ps();
+        for (int g = 0; g < QK_TURBO4 / 8; g++) {
+            const uint8_t q0 = qs[4 * g + 0];
+            const uint8_t q1 = qs[4 * g + 1];
+            const uint8_t q2 = qs[4 * g + 2];
+            const uint8_t q3 = qs[4 * g + 3];
+            const __m256 cv = _mm256_set_ps(
+                TURBO_DOT_CENTROIDS_4BIT[q3 >> 4], TURBO_DOT_CENTROIDS_4BIT[q3 & 0xF],
+                TURBO_DOT_CENTROIDS_4BIT[q2 >> 4], TURBO_DOT_CENTROIDS_4BIT[q2 & 0xF],
+                TURBO_DOT_CENTROIDS_4BIT[q1 >> 4], TURBO_DOT_CENTROIDS_4BIT[q1 & 0xF],
+                TURBO_DOT_CENTROIDS_4BIT[q0 >> 4], TURBO_DOT_CENTROIDS_4BIT[q0 & 0xF]
+            );
+            acc = _mm256_fmadd_ps(cv, _mm256_loadu_ps(yb + 8 * g), acc);
+        }
+        total += norm * ggml_turbo_hsum_f32_8(acc);
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        for (int g = 0; g < QK_TURBO4 / 8; g++) {
+            const uint8_t q0 = qs[4 * g + 0];
+            const uint8_t q1 = qs[4 * g + 1];
+            const uint8_t q2 = qs[4 * g + 2];
+            const uint8_t q3 = qs[4 * g + 3];
+            const float c0[4] = {
+                TURBO_DOT_CENTROIDS_4BIT[q0 & 0xF], TURBO_DOT_CENTROIDS_4BIT[q0 >> 4],
+                TURBO_DOT_CENTROIDS_4BIT[q1 & 0xF], TURBO_DOT_CENTROIDS_4BIT[q1 >> 4]
+            };
+            const float c1[4] = {
+                TURBO_DOT_CENTROIDS_4BIT[q2 & 0xF], TURBO_DOT_CENTROIDS_4BIT[q2 >> 4],
+                TURBO_DOT_CENTROIDS_4BIT[q3 & 0xF], TURBO_DOT_CENTROIDS_4BIT[q3 >> 4]
+            };
+            acc0 = vfmaq_f32(acc0, vld1q_f32(c0), vld1q_f32(yb + 8 * g + 0));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(c1), vld1q_f32(yb + 8 * g + 4));
+        }
+        total += norm * ggml_turbo_hsum_f32_8(acc0, acc1);
+#else
+        float bsum0 = 0.0f, bsum1 = 0.0f;
+        for (int g = 0; g < QK_TURBO4 / 8; g++) {
+            const uint8_t q0 = qs[4 * g + 0];
+            const uint8_t q1 = qs[4 * g + 1];
+            const uint8_t q2 = qs[4 * g + 2];
+            const uint8_t q3 = qs[4 * g + 3];
+            const float * yg = yb + 8 * g;
+            bsum0 += TURBO_DOT_CENTROIDS_4BIT[q0 & 0xF] * yg[0]
+                   + TURBO_DOT_CENTROIDS_4BIT[q0 >> 4]  * yg[1]
+                   + TURBO_DOT_CENTROIDS_4BIT[q1 & 0xF] * yg[2]
+                   + TURBO_DOT_CENTROIDS_4BIT[q1 >> 4]  * yg[3];
+            bsum1 += TURBO_DOT_CENTROIDS_4BIT[q2 & 0xF] * yg[4]
+                   + TURBO_DOT_CENTROIDS_4BIT[q2 >> 4]  * yg[5]
+                   + TURBO_DOT_CENTROIDS_4BIT[q3 & 0xF] * yg[6]
+                   + TURBO_DOT_CENTROIDS_4BIT[q3 >> 4]  * yg[7];
+        }
+        total += norm * ggml_turbo_hsum_f32_8(bsum0, bsum1);
+#endif
+    }
+    *s = total;
+#else
     float tmp[4096];
     GGML_ASSERT(n <= 4096);
     ggml_get_type_traits(GGML_TYPE_TURBO4_0)->to_float(vx, tmp, n);
@@ -4241,4 +4473,5 @@ static void ggml_vec_dot_turbo4_0_f32(int n, float * GGML_RESTRICT s, size_t bs,
         sum += tmp[i] * y[i];
     }
     *s = sum;
+#endif
 }
