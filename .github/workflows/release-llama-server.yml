@@ -35,6 +35,7 @@ jobs:
               -DGGML_METAL=ON
               -DGGML_METAL_EMBED_LIBRARY=ON
               -DGGML_NATIVE=OFF
+              -DGGML_OPENMP=OFF
               -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
             rpath: '@executable_path;@loader_path'
             archive_name: turboquant-llama-macos-arm64.tar.gz
@@ -60,12 +61,12 @@ jobs:
 
           - target: linux-x64-cuda
             os: ubuntu-24.04
-            cuda_archs: '75-real;80-real;86-real;89-real;90-real;120'
+            cuda_archs: '75-virtual;80-virtual;86-real;89-real;90-virtual;120a-real'
             cmake_args: >-
               -DGGML_CUDA=ON
+              -DGGML_CUDA_NCCL=OFF
               -DGGML_NATIVE=OFF
               -DGGML_OPENMP=ON
-              -DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90-real;120
             rpath: '$ORIGIN'
             archive_name: turboquant-llama-linux-x64-cuda.tar.gz
             platform: linux
@@ -91,7 +92,7 @@ jobs:
 
           - target: windows-x64-cuda
             os: windows-2022
-            cuda_archs: '75-real;80-real;86-real;89-real;120'
+            cuda_archs: '75-virtual;80-virtual;86-real;89-real;120a-real'
             cmake_args: >-
               -DGGML_CUDA=ON
               -DGGML_BACKEND_DL=ON
@@ -117,6 +118,7 @@ jobs:
           sudo dpkg -i /tmp/cuda-keyring.deb
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
+            ninja-build \
             cuda-nvcc-12-8 \
             cuda-cudart-dev-12-8 \
             libcublas-dev-12-8 \
@@ -135,7 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools
+          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools ninja-build
           sudo rm -rf /var/lib/apt/lists/*
 
       - name: Install CUDA toolkit (windows-x64-cuda)
@@ -190,35 +192,72 @@ jobs:
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           & "$cudaPath\bin\nvcc.exe" --version
 
+      - name: Setup ccache
+        if: matrix.target != 'windows-x64'
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: turboquant-${{ matrix.target }}${{ matrix.cuda && '-cuda12.8' || '' }}
+          max-size: ${{ matrix.cuda && '1.5G' || '500M' }}
+          evict-old-files: 1d
+
       - name: Configure and build (macOS / Linux)
         if: matrix.platform != 'windows'
         shell: bash
         env:
           CMAKE_EXTRA_ARGS: ${{ matrix.cmake_args }}
+          CUDA_ARCHS: ${{ matrix.cuda_archs }}
           INSTALL_RPATH: ${{ matrix.rpath }}
           TARGET_NAME: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
         run: |
           set -euo pipefail
-          # Cap parallel jobs explicitly: bare --parallel passes unbounded -j to GNU Make,
-          # which OOMs 16 GB Linux runners when building SPIRV-Tools/shaderc or nvcc templates.
+          # Cap parallel jobs for Vulkan shaderc (high per-TU RAM); use full NCPU elsewhere
           NCPU="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
           JOBS="${NCPU}"
           if [[ "${TARGET_NAME}" == "linux-x64-vulkan" ]]; then
             JOBS=2
-          elif [[ "${TARGET_NAME}" == "linux-x64-cuda" ]]; then
-            JOBS=$(( NCPU > 3 ? 3 : NCPU ))
           fi
           export CMAKE_BUILD_PARALLEL_LEVEL="${JOBS}"
+
+          CMAKE_GEN_ARGS=()
+          if [[ "${PLATFORM}" == "linux" ]]; then
+            if ! command -v ninja >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends ninja-build
+              sudo rm -rf /var/lib/apt/lists/*
+            fi
+            CMAKE_GEN_ARGS=(-G Ninja)
+          fi
+
+          CMAKE_ARCH_ARGS=()
+          if [[ -n "${CUDA_ARCHS:-}" ]]; then
+            CMAKE_ARCH_ARGS=(-DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}")
+          fi
+
+          CMAKE_LAUNCHER_ARGS=()
+          if [[ "${TARGET_NAME}" == "linux-x64-vulkan" ]]; then
+            # Forward compiler launchers into shaderc's ExternalProject_Add so shaderc is cached too
+            CMAKE_LAUNCHER_ARGS=(
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            )
+          fi
+
           # shellcheck disable=SC2086
           cmake -S llama-cpp-turboquant -B build \
+            ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_INSTALL_RPATH="${INSTALL_RPATH}" \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DGGML_CCACHE=OFF \
+            -DGGML_CCACHE=ON \
             -DLLAMA_OPENSSL=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
+            ${CMAKE_ARCH_ARGS[@]+"${CMAKE_ARCH_ARGS[@]}"} \
+            ${CMAKE_LAUNCHER_ARGS[@]+"${CMAKE_LAUNCHER_ARGS[@]}"} \
             ${CMAKE_EXTRA_ARGS}
           if [[ "${TARGET_NAME}" == "linux-x64-vulkan" ]]; then
             # Build shaderc + vulkan-shaders-gen first to avoid overlapping heavy C++ compiles
@@ -262,13 +301,15 @@ jobs:
         shell: cmd
         env:
           CUDA_ARCHS: ${{ matrix.cuda_archs }}
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           cmake -S llama-cpp-turboquant -B build -G "Ninja Multi-Config" ^
             -DBUILD_SHARED_LIBS=ON ^
             -DGGML_BACKEND_DL=ON ^
             -DGGML_NATIVE=OFF ^
-            -DGGML_CCACHE=OFF ^
+            -DGGML_CCACHE=ON ^
             -DGGML_CUDA=ON ^
             -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
             -DCMAKE_CUDA_ARCHITECTURES="%CUDA_ARCHS%" ^
