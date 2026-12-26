@@ -298,6 +298,41 @@ Apple M4 Mac mini (16 GB Birleşik Bellek, baz 256 GB NVMe SSD) üzerinde `fcntl
 - `turbo4/turbo4` **hibrit dikkat modelleri** içindir (QSA sparse indexer'lı Qwen4-35B-A3B); dense modellerde `f16/turbo4`'tan kesinlikle kötüdür.
 - Kısa bağlamda (2K) tüm turbo yapılandırmaları ya başa baş ya da yavaştır — dense decode ağırlık bant genişliğine bağlıdır, KV trafiğine değil. Turbo-V kazancı, KV trafiğinin bant genişliği bütçesinde gerçek paya dönüştüğü uzun bağlamda ortaya çıkar.
 
+## Benchmark Prompt
+
+Farklı iş yüklerinde (özellikle MoE + MTP spekülatif çözümleme ile) gerçek dünya decode hızını tekrarlanabilir biçimde ölçmek için aşağıdaki 4 İngilizce prompt'u doğrudan kopyalayıp deneyebilirsiniz. Güvenilir kararlı `tok/s` ölçümü için **300–500+ token** üreten prompt'lara (1–3) odaklanın; 50–150 token'lık kısa yanıtlar ilk token gecikmesi ve düşünme→metin geçişinden fazla etkilenir.
+
+### 1. Code Generation (Yüksek MTP Kabulü — Gerçek Üst Hız)
+*Apple M4 16 GB beklentisi (`Qwen4-35B-A3B-UD-IQ2_XXS`, `KV=turbo4/turbo3`, `MTP max=2`): **40–46 tok/s** (~%75–90 MTP kabul)*
+
+```text
+Write a production-quality async Token Bucket + Sliding Window rate limiter class in Python using only the standard library (asyncio, collections, time, dataclasses). Include an in-memory Redis-like TTL cache, per-key rate limits, burst support, an async context manager (`async with limiter.acquire(key):`), and at least 6 thorough unit tests using `unittest.IsolatedAsyncioTestCase`. Output only clean, well-documented, complete code.
+```
+
+### 2. Structured JSON Generation (MTP Tavan Hızı)
+*Apple M4 16 GB beklentisi: **44–52 tok/s** (~%85–95 MTP kabul — 120 GB/s bellek bant genişliğinin pratik tavanı)*
+
+```text
+Generate a valid JSON array of 25 products for an e-commerce REST API. Every product must contain the exact fields: `id` (formatted as `PRD-001`), `sku`, `name`, `category`, `price_usd`, `stock`, `rating`, `tags` (array of 3 strings), `dimensions_cm` (`width`, `height`, `depth`), and `is_active`. Output only valid JSON with no extra explanation.
+```
+
+### 3. Long-Form Technical Prose (Kararlı Doğal Dil Decode)
+*Apple M4 16 GB beklentisi: **35–40 tok/s** (~%55–70 MTP kabul — 600+ token boyunca kararlı düzyazı hızı)*
+
+```text
+Write a comprehensive technical guide explaining KV cache compression, FlashAttention, Mixture-of-Experts (MoE) routing, and Multi-Token Prediction (MTP) in modern large language models. In each section, contrast memory-bandwidth-bound decode with compute-bound prefill, explain why these techniques are critical on 16 GB unified-memory Apple Silicon devices, and walk through long-context (128K+) bottlenecks with concrete numbers. Make it at least 800 words.
+```
+
+### 4. Compact Reasoning + Hardware Math (Dengeli Düşünme & Özet)
+*Apple M4 16 GB beklentisi: **37–42 tok/s** (düşünme + yapısal özet dengesi)*
+
+```text
+When running a 35B-parameter (3B active) MoE model with a 163K context window on a 16 GB Apple M4 Mac mini:
+1) Why is token generation speed governed by memory bandwidth (120 GB/s) rather than GPU TFLOPS?
+2) Why does MTP speculative decoding yield +45% speedup on code generation but only +15% on free-form chat?
+Answer both questions step by step using explicit formulas and numbers.
+```
+
 ## Kaynakça
 
 1. Turney, T. (2026). *TurboQuant+: Extreme-Efficiency Inference Engine for Large Language Models*. GitHub repository. [https://github.com/TheTom/turboquant_plus](https://github.com/TheTom/turboquant_plus)
