@@ -1,5 +1,6 @@
 #import "ggml-metal-device.h"
 #import "ggml-metal-fusion.h"
+#import "ggml-metal-ops.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -2201,6 +2202,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             return has_simdgroup_reduction;
+        case GGML_OP_CUSTOM:
+            return has_simdgroup_reduction && ggml_metal_op_top_k_rows_supported(op);
         default:
             return false;
     }

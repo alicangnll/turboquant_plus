@@ -354,6 +354,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
             } break;
+        case GGML_OP_CUSTOM:
+            {
+                n_fuse = ggml_metal_op_top_k_rows(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -1736,6 +1740,175 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, bid, 6);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
+    }
+
+    return 1;
+}
+
+bool ggml_metal_op_top_k_rows_supported(const ggml_tensor * op) {
+    if (op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+
+    const char * id = ggml_internal_op_id(op);
+    if (id == nullptr || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+        return false;
+    }
+
+    if (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (op->nb[0] != ggml_type_size(op->type)) {
+        return false;
+    }
+
+    const ggml_tensor * top_k  = op->src[0];
+    const ggml_tensor * score  = op->src[1];
+    const ggml_tensor * blocks = op->src[2];
+    const ggml_tensor * extra  = op->src[3];
+
+    if (top_k == nullptr || top_k->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (score != nullptr && score->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (blocks != nullptr && blocks->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (extra != nullptr && extra->type != GGML_TYPE_I32) {
+        return false;
+    }
+
+    const int64_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    if (n_kv <= 0 || n_group < 1 || n_group > 32) {
+        return false;
+    }
+
+    const int64_t n_pick = blocks ? blocks->ne[1] : (score ? score->ne[0] : n_kv);
+    if (n_group == 1 && (top_k->ne[0] > 2048 || n_pick > 2000000)) {
+        return false;
+    }
+
+    return true;
+}
+
+size_t ggml_metal_op_top_k_rows_extra(const ggml_tensor * op) {
+    if (!ggml_metal_op_top_k_rows_supported(op)) {
+        return 0;
+    }
+
+    const int64_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    if (n_group <= 1) {
+        return 0;
+    }
+
+    const ggml_tensor * top_k  = op->src[0];
+    const ggml_tensor * score  = op->src[1];
+    const ggml_tensor * blocks = op->src[2];
+
+    const int64_t n_kv     = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t n_pick   = blocks ? blocks->ne[1] : (score ? score->ne[0] : n_kv);
+    const int64_t n_grp1   = (top_k->ne[1] + n_group - 1)/n_group;
+    const int64_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
+
+    return 16 + (size_t) n_groups * (size_t) n_pick * sizeof(uint32_t);
+}
+
+int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    GGML_ASSERT(ggml_metal_op_top_k_rows_supported(op));
+
+    const ggml_tensor * top_k  = op->src[0];
+    const ggml_tensor * score  = op->src[1];
+    const ggml_tensor * blocks = op->src[2];
+    const ggml_tensor * extra  = op->src[3];
+
+    const int32_t n_res   = (int32_t) op->ne[0];
+    const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    const int32_t n_top   = (int32_t) top_k->ne[0];
+    const int32_t ne1     = (int32_t) top_k->ne[1];
+    const int32_t ne2     = (int32_t) top_k->ne[2];
+    const int32_t ne3     = (int32_t) top_k->ne[3];
+    const int32_t n_blk   = blocks ? (int32_t) blocks->ne[0] : 1;
+    const int32_t n_pick  = blocks ? (int32_t) blocks->ne[1] : (score ? (int32_t) score->ne[0] : n_kv);
+    const int32_t n_extra = extra  ? (int32_t) extra->ne[0]  : 0;
+    const int32_t n_grp1  = (ne1 + n_group - 1)/n_group;
+
+    if (n_res == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) {
+        return 1;
+    }
+
+    const bool grouped    = n_group > 1;
+    const bool has_score  = score  != nullptr;
+    const bool has_blocks = blocks != nullptr;
+    const bool has_extra  = extra  != nullptr;
+
+    ggml_metal_kargs_top_k_rows args = {
+        /*.n_res   =*/ n_res,
+        /*.n_kv    =*/ n_kv,
+        /*.n_group =*/ n_group,
+        /*.n_top   =*/ n_top,
+        /*.n_pick  =*/ n_pick,
+        /*.n_blk   =*/ n_blk,
+        /*.n_extra =*/ n_extra,
+        /*.ne1     =*/ ne1,
+        /*.ne2     =*/ ne2,
+        /*.n_grp1  =*/ n_grp1,
+        /*.nbk0    =*/ top_k->nb[0],
+        /*.nbk1    =*/ top_k->nb[1],
+        /*.nbk2    =*/ top_k->nb[2],
+        /*.nbk3    =*/ top_k->nb[3],
+        /*.nbs0    =*/ has_score  ? score->nb[0]  : 0,
+        /*.nbs1    =*/ has_score  ? score->nb[1]  : 0,
+        /*.nbs2    =*/ has_score  ? score->nb[2]  : 0,
+        /*.nbs3    =*/ has_score  ? score->nb[3]  : 0,
+        /*.nbb0    =*/ has_blocks ? blocks->nb[0] : 0,
+        /*.nbb1    =*/ has_blocks ? blocks->nb[1] : 0,
+        /*.nbe0    =*/ has_extra  ? extra->nb[0]  : 0,
+        /*.nbe1    =*/ has_extra  ? extra->nb[1]  : 0,
+        /*.nbe2    =*/ has_extra  ? extra->nb[2]  : 0,
+        /*.nbe3    =*/ has_extra  ? extra->nb[3]  : 0,
+        /*.nbd1    =*/ op->nb[1],
+        /*.nbd2    =*/ op->nb[2],
+        /*.nbd3    =*/ op->nb[3],
+    };
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op, grouped, has_score, has_blocks, has_extra);
+
+    ggml_metal_buffer_id bid_top_k = ggml_metal_get_buffer_id(top_k);
+    ggml_metal_buffer_id bid_dst   = ggml_metal_get_buffer_id(op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(enc, bid_top_k, 1);
+    ggml_metal_encoder_set_buffer(enc, has_score  ? ggml_metal_get_buffer_id(score)  : bid_top_k, 2);
+    ggml_metal_encoder_set_buffer(enc, has_blocks ? ggml_metal_get_buffer_id(blocks) : bid_top_k, 3);
+    ggml_metal_encoder_set_buffer(enc, has_extra  ? ggml_metal_get_buffer_id(extra)  : bid_top_k, 4);
+    ggml_metal_encoder_set_buffer(enc, bid_dst, 5);
+
+    const int nth = 256;
+
+    if (grouped) {
+        ggml_metal_buffer_id bid_tmp = bid_dst;
+        bid_tmp.offs = GGML_PAD(bid_dst.offs + ggml_nbytes(op), 16);
+        ggml_metal_encoder_set_buffer(enc, bid_tmp, 6);
+
+        const int n_groups = n_grp1 * ne2 * ne3;
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_groups, 1, 1, nth, 1, 1);
+    } else {
+        const size_t smem = std::max<size_t>(16, (size_t) ((n_top + 3)/4) * 4 * sizeof(uint32_t));
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+        const int n_rows   = ne1 * ne2 * ne3;
+        const int n_chunks = (n_res + nth - 1)/nth;
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, n_chunks, 1, nth, 1, 1);
     }
 
     return 1;

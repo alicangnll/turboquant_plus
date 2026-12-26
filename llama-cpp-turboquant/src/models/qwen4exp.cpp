@@ -888,7 +888,18 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            return 1;
+        }
+        // On quantized KV caches, prompt-size grouped kv_rows (n_group=8) gathers & dequantizes
+        // up to (ubatch/8) * 8 * n_sel rows into ~1 GiB of F16 scratch per layer, hurting both
+        // memory pressure and prefill bandwidth compared to single-pass dense KV dequant.
+        // Keep sparse kv_rows for decode/drafts (n_group=1, 0 extra scratch) and use dense mask
+        // for large prompt ubatches on quantized KV.
+        if (cparams.kv_quantized) {
+            return 0;
+        }
+        return 8;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
