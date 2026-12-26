@@ -1,6 +1,6 @@
 #include "common.h"
 
-// OP: 0 - add, 1 - sub, 2 - mul, 3 - div
+// OP: 0 - add, 1 - sub, 2 - mul, 3 - div, 4 - mul(src0, sigmoid(src1))
 constant short FC_bin_op [[function_constant(FC_BIN + 0)]];
 constant short FC_bin_f  [[function_constant(FC_BIN + 1)]];
 constant bool  FC_bin_rb [[function_constant(FC_BIN + 2)]];
@@ -50,6 +50,10 @@ kernel void kernel_bin_fuse_impl(
 
             if (FC_OP == 3) {
                 dst_row[i0] = src0_row[i0] / src1_row[i1];
+            }
+
+            if (FC_OP == 4) {
+                dst_row[i0] = src0_row[i0] * (T(1) / (T(1) + exp(-src1_row[i1])));
             }
         } else {
             T0 res = src0_row[i0];
@@ -116,6 +120,10 @@ kernel void kernel_bin_fuse_impl(
 
                 if (FC_OP == 3) {
                     dst_ptr[i0] = src0_ptr[i0] / src1_ptr[i10];
+                }
+
+                if (FC_OP == 4) {
+                    dst_ptr[i0] = src0_ptr[i0] * (T(1) / (T(1) + exp(-src1_ptr[i10])));
                 }
             }
         } else {

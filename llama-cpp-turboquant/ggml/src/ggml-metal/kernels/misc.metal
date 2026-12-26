@@ -838,7 +838,8 @@ kernel void kernel_turbo_wht(
     }
 }
 
-constant int FC_dsv4_hc_n_hc [[function_constant(FC_DSV4_HC + 0)]];
+constant int  FC_dsv4_hc_n_hc     [[function_constant(FC_DSV4_HC + 0)]];
+constant bool FC_dsv4_hc_post_sig [[function_constant(FC_DSV4_HC + 1)]];
 
 kernel void kernel_dsv4_hc_comb_f32(
         constant ggml_metal_kargs_dsv4_hc_comb & args,
@@ -974,6 +975,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     float post_lane = 0.0f;
     if (tiisg < hc) {
         post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (FC_dsv4_hc_post_sig) {
+            post_lane = args.post_scale / (1.0f + exp(-post_lane));
+        }
     }
 
     float post_reg[hc];

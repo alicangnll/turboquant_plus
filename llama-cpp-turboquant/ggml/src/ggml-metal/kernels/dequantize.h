@@ -580,6 +580,12 @@ void dequantize_q6_K(device const block_q6_K *xb, short il, thread type4x4 & reg
 }
 
 template <typename type4x4>
+static inline typename value_type_4<typename value_type<type4x4>::type>::type iq_deq4(uchar4 g, uint8_t s, float dl) {
+    const float4 fg = float4(g) * dl;
+    return (typename value_type_4<typename value_type<type4x4>::type>::type)(select(fg, -fg, bool4(s & 1, s & 2, s & 4, s & 8)));
+}
+
+template <typename type4x4>
 void dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, thread type4x4 & reg) {
     // il is 0...15 for QK_K = 256 => index of block of 32 is il/2
     const float d = xb->d;
@@ -592,16 +598,16 @@ void dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, thread type4x
     const uint32_t aux32_s = q2[2] | (q2[3] << 16);
     thread const uint8_t * aux8 = (thread const uint8_t *)&aux32_g;
     const float dl = d * (0.5f + (aux32_s >> 28)) * 0.25f;
-    constant uint8_t * grid = (constant uint8_t *)(iq2xxs_grid + aux8[2*il+0]);
-    uint8_t signs = ksigns_iq2xs[(aux32_s >> 14*il) & 127];
-    for (int i = 0; i < 8; ++i) {
-        reg[i/4][i%4] = (typename value_type<type4x4>::type) (dl * grid[i] * (signs & kmask_iq2xs[i] ? -1.f : 1.f));
-    }
-    grid = (constant uint8_t *)(iq2xxs_grid + aux8[2*il+1]);
-    signs = ksigns_iq2xs[(aux32_s >> (14*il+7)) & 127];
-    for (int i = 0; i < 8; ++i) {
-        reg[2+i/4][i%4] = (typename value_type<type4x4>::type) (dl * grid[i] * (signs & kmask_iq2xs[i] ? -1.f : 1.f));
-    }
+
+    constant uchar4 * g0 = (constant uchar4 *)(iq2xxs_grid + aux8[2*il+0]);
+    const uint8_t s0 = ksigns_iq2xs[(aux32_s >> (14*il)) & 127];
+    reg[0] = iq_deq4<type4x4>(g0[0], s0,      dl);
+    reg[1] = iq_deq4<type4x4>(g0[1], s0 >> 4, dl);
+
+    constant uchar4 * g1 = (constant uchar4 *)(iq2xxs_grid + aux8[2*il+1]);
+    const uint8_t s1 = ksigns_iq2xs[(aux32_s >> (14*il+7)) & 127];
+    reg[2] = iq_deq4<type4x4>(g1[0], s1,      dl);
+    reg[3] = iq_deq4<type4x4>(g1[1], s1 >> 4, dl);
 }
 
 template <typename type4x4>
@@ -612,17 +618,19 @@ void dequantize_iq2_xs(device const block_iq2_xs * xb, short il, thread type4x4 
     il = il%2;
     // il = 0 or 1. il = 0 processes the first 16 quants in a block of 32, il = 1 the second 16
     device const uint16_t * q2 = xb->qs + 4*ib32;
-    const float dl = d * (0.5f + ((xb->scales[ib32] >> 4*il) & 0xf)) * 0.25f;
-    constant uint8_t * grid = (constant uint8_t *)(iq2xs_grid + (q2[2*il+0] & 511));
-    uint8_t signs = ksigns_iq2xs[q2[2*il+0] >> 9];
-    for (int i = 0; i < 8; ++i) {
-        reg[i/4][i%4] = (typename value_type<type4x4>::type) (dl * grid[i] * (signs & kmask_iq2xs[i] ? -1.f : 1.f));
-    }
-    grid = (constant uint8_t *)(iq2xs_grid + (q2[2*il+1] & 511));
-    signs = ksigns_iq2xs[q2[2*il+1] >> 9];
-    for (int i = 0; i < 8; ++i) {
-        reg[2+i/4][i%4] = (typename value_type<type4x4>::type) (dl * grid[i] * (signs & kmask_iq2xs[i] ? -1.f : 1.f));
-    }
+    const float dl = d * (0.5f + ((xb->scales[ib32] >> (4*il)) & 0xf)) * 0.25f;
+
+    const uint16_t q20 = q2[2*il+0];
+    constant uchar4 * g0 = (constant uchar4 *)(iq2xs_grid + (q20 & 511));
+    const uint8_t s0 = ksigns_iq2xs[q20 >> 9];
+    reg[0] = iq_deq4<type4x4>(g0[0], s0,      dl);
+    reg[1] = iq_deq4<type4x4>(g0[1], s0 >> 4, dl);
+
+    const uint16_t q21 = q2[2*il+1];
+    constant uchar4 * g1 = (constant uchar4 *)(iq2xs_grid + (q21 & 511));
+    const uint8_t s1 = ksigns_iq2xs[q21 >> 9];
+    reg[2] = iq_deq4<type4x4>(g1[0], s1,      dl);
+    reg[3] = iq_deq4<type4x4>(g1[1], s1 >> 4, dl);
 }
 
 template <typename type4x4>
@@ -636,20 +644,18 @@ void dequantize_iq3_xxs(device const block_iq3_xxs * xb, short il, thread type4x
     device const uint16_t * gas = (device const uint16_t *)(xb->qs + QK_K/4) + 2*ib32;
     const uint32_t aux32 = gas[0] | (gas[1] << 16);
     const float dl = d * (0.5f + (aux32 >> 28)) * 0.5f;
-    constant uint8_t * grid1 = (constant uint8_t *)(iq3xxs_grid + q3[4*il+0]);
-    constant uint8_t * grid2 = (constant uint8_t *)(iq3xxs_grid + q3[4*il+1]);
-    uint8_t signs = ksigns_iq2xs[(aux32 >> 14*il) & 127];
-    for (int i = 0; i < 4; ++i) {
-        reg[0][i] = (typename value_type<type4x4>::type) (dl * grid1[i] * (signs & kmask_iq2xs[i+0] ? -1.f : 1.f));
-        reg[1][i] = (typename value_type<type4x4>::type) (dl * grid2[i] * (signs & kmask_iq2xs[i+4] ? -1.f : 1.f));
-    }
-    grid1 = (constant uint8_t *)(iq3xxs_grid + q3[4*il+2]);
-    grid2 = (constant uint8_t *)(iq3xxs_grid + q3[4*il+3]);
-    signs = ksigns_iq2xs[(aux32 >> (14*il+7)) & 127];
-    for (int i = 0; i < 4; ++i) {
-        reg[2][i] = (typename value_type<type4x4>::type) (dl * grid1[i] * (signs & kmask_iq2xs[i+0] ? -1.f : 1.f));
-        reg[3][i] = (typename value_type<type4x4>::type) (dl * grid2[i] * (signs & kmask_iq2xs[i+4] ? -1.f : 1.f));
-    }
+
+    const uchar4 g0 = *(constant uchar4 *)(iq3xxs_grid + q3[4*il+0]);
+    const uchar4 g1 = *(constant uchar4 *)(iq3xxs_grid + q3[4*il+1]);
+    const uint8_t s0 = ksigns_iq2xs[(aux32 >> (14*il)) & 127];
+    reg[0] = iq_deq4<type4x4>(g0, s0,      dl);
+    reg[1] = iq_deq4<type4x4>(g1, s0 >> 4, dl);
+
+    const uchar4 g2 = *(constant uchar4 *)(iq3xxs_grid + q3[4*il+2]);
+    const uchar4 g3 = *(constant uchar4 *)(iq3xxs_grid + q3[4*il+3]);
+    const uint8_t s1 = ksigns_iq2xs[(aux32 >> (14*il+7)) & 127];
+    reg[2] = iq_deq4<type4x4>(g2, s1,      dl);
+    reg[3] = iq_deq4<type4x4>(g3, s1 >> 4, dl);
 }
 
 template <typename type4x4>
@@ -661,20 +667,20 @@ void dequantize_iq3_s(device const block_iq3_s * xb, short il, thread type4x4 & 
     // il = 0 or 1. il = 0 processes the first 16 quants in a block of 32, il = 1 the second 16
     device const uint8_t * qs = xb->qs + 8*ib32;
     device const uint8_t * signs = xb->signs + 4*ib32 + 2*il;
-    const uint8_t qh = xb->qh[ib32] >> 4*il;
-    const float dl = d * (1 + 2*((xb->scales[ib32/2] >> 4*(ib32%2)) & 0xf));
-    constant uint8_t * grid1 = (constant uint8_t *)(iq3s_grid + (qs[4*il+0] | ((qh << 8) & 256)));
-    constant uint8_t * grid2 = (constant uint8_t *)(iq3s_grid + (qs[4*il+1] | ((qh << 7) & 256)));
-    for (int i = 0; i < 4; ++i) {
-        reg[0][i] = (typename value_type<type4x4>::type) (dl * grid1[i] * select(1, -1, signs[0] & kmask_iq2xs[i+0]));
-        reg[1][i] = (typename value_type<type4x4>::type) (dl * grid2[i] * select(1, -1, signs[0] & kmask_iq2xs[i+4]));
-    }
-    grid1 = (constant uint8_t *)(iq3s_grid + (qs[4*il+2] | ((qh << 6) & 256)));
-    grid2 = (constant uint8_t *)(iq3s_grid + (qs[4*il+3] | ((qh << 5) & 256)));
-    for (int i = 0; i < 4; ++i) {
-        reg[2][i] = (typename value_type<type4x4>::type) (dl * grid1[i] * select(1, -1, signs[1] & kmask_iq2xs[i+0]));
-        reg[3][i] = (typename value_type<type4x4>::type) (dl * grid2[i] * select(1, -1, signs[1] & kmask_iq2xs[i+4]));
-    }
+    const uint8_t qh = xb->qh[ib32] >> (4*il);
+    const float dl = d * (1 + 2*((xb->scales[ib32/2] >> (4*(ib32%2))) & 0xf));
+
+    const uchar4 g0 = *(constant uchar4 *)(iq3s_grid + (qs[4*il+0] | ((qh << 8) & 256)));
+    const uchar4 g1 = *(constant uchar4 *)(iq3s_grid + (qs[4*il+1] | ((qh << 7) & 256)));
+    const uint8_t s0 = signs[0];
+    reg[0] = iq_deq4<type4x4>(g0, s0,      dl);
+    reg[1] = iq_deq4<type4x4>(g1, s0 >> 4, dl);
+
+    const uchar4 g2 = *(constant uchar4 *)(iq3s_grid + (qs[4*il+2] | ((qh << 6) & 256)));
+    const uchar4 g3 = *(constant uchar4 *)(iq3s_grid + (qs[4*il+3] | ((qh << 5) & 256)));
+    const uint8_t s1 = signs[1];
+    reg[2] = iq_deq4<type4x4>(g2, s1,      dl);
+    reg[3] = iq_deq4<type4x4>(g3, s1 >> 4, dl);
 }
 
 template <typename type4x4>
@@ -686,14 +692,18 @@ void dequantize_iq2_s(device const block_iq2_s * xb, short il, thread type4x4 & 
     // il = 0 or 1. il = 0 processes the first 16 quants in a block of 32, il = 1 the second 16
     device const uint8_t * qs = xb->qs + 4*ib32 + 2*il;
     device const uint8_t * signs = qs + QK_K/8;
-    const uint8_t qh = xb->qh[ib32] >> 4*il;
-    const float dl = d * (0.5f + ((xb->scales[ib32] >> 4*il) & 0xf)) * 0.25f;
-    constant uint8_t * grid1 = (constant uint8_t *)(iq2s_grid + (qs[0] | ((qh << 8) & 0x300)));
-    constant uint8_t * grid2 = (constant uint8_t *)(iq2s_grid + (qs[1] | ((qh << 6) & 0x300)));
-    for (int i = 0; i < 8; ++i) {
-        reg[i/4+0][i%4] = (typename value_type<type4x4>::type) (dl * grid1[i] * select(1, -1, signs[0] & kmask_iq2xs[i]));
-        reg[i/4+2][i%4] = (typename value_type<type4x4>::type) (dl * grid2[i] * select(1, -1, signs[1] & kmask_iq2xs[i]));
-    }
+    const uint8_t qh = xb->qh[ib32] >> (4*il);
+    const float dl = d * (0.5f + ((xb->scales[ib32] >> (4*il)) & 0xf)) * 0.25f;
+
+    constant uchar4 * g0 = (constant uchar4 *)(iq2s_grid + (qs[0] | ((qh << 8) & 0x300)));
+    const uint8_t s0 = signs[0];
+    reg[0] = iq_deq4<type4x4>(g0[0], s0,      dl);
+    reg[1] = iq_deq4<type4x4>(g0[1], s0 >> 4, dl);
+
+    constant uchar4 * g1 = (constant uchar4 *)(iq2s_grid + (qs[1] | ((qh << 6) & 0x300)));
+    const uint8_t s1 = signs[1];
+    reg[2] = iq_deq4<type4x4>(g1[0], s1,      dl);
+    reg[3] = iq_deq4<type4x4>(g1[1], s1 >> 4, dl);
 }
 
 template <typename type4x4>
