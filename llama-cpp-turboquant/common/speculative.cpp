@@ -3243,8 +3243,20 @@ common_params common_base_params_to_speculative(const common_params & params) {
         }
     }
 
-    result.cache_type_k  = params_spec.cache_type_k;
-    result.cache_type_v  = params_spec.cache_type_v;
+    if (has_draft) {
+        result.cache_type_k = params_spec.cache_type_k;
+        result.cache_type_v = params_spec.cache_type_v;
+    } else {
+        // MTP shares the target model's attention architecture and full n_ctx; inherit the
+        // target KV cache types unless -ctkd / -ctvd was explicitly passed, avoiding an
+        // oversized F16 MTP KV allocation (e.g. 400 MiB vs 116 MiB at 160K ctx).
+        if (params_spec.cache_type_k_explicit) {
+            result.cache_type_k = params_spec.cache_type_k;
+        }
+        if (params_spec.cache_type_v_explicit) {
+            result.cache_type_v = params_spec.cache_type_v;
+        }
+    }
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 
