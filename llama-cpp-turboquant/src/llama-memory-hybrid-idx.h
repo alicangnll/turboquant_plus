@@ -216,6 +216,9 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+    // state-only variant: writes only new_pool_{idxs,rep,pos} without pool scoring masks
+    void set_input_kpool_state_only(ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                                    ggml_tensor * new_pool_pos = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

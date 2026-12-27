@@ -2024,6 +2024,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // Adaptive draft width ("draft as wide as pays"): per-sequence EMA acceptance rate
+    bool                 adaptive_width = false;
+    std::vector<float>   ema_acc;
+    std::vector<int32_t> last_drafted;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2102,6 +2107,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        const char * env_amtp = std::getenv("TURBO_ADAPTIVE_MTP");
+        adaptive_width = (this->params.n_max >= 3 && this->params.p_min <= 0.0f && !(env_amtp && env_amtp[0] == '0'));
+        ema_acc.assign(n_seq, 0.65f);
+        last_drafted.assign(n_seq, 0);
+
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
@@ -2134,6 +2144,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            ema_acc[seq_id]      = 0.65f;
+            last_drafted[seq_id] = 0;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2418,6 +2432,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
+                // Adaptive width gate: decide before paying for the next draft step + verify row.
+                if (adaptive_width && !dp.result_q) {
+                    const float p_top = cur_p->data[0].p;
+                    const int   n_cur = (int) result.size();
+                    const bool  stop_early =
+                        (n_cur == 1 && p_top < 0.30f) ||
+                        (n_cur == 2 && (p_top < 0.78f || ema_acc[seq_id] < 0.66f)) ||
+                        (n_cur >= 3 && (p_top < 0.90f || ema_acc[seq_id] < 0.78f));
+                    if (stop_early) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                }
+
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
                     chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
@@ -2462,12 +2491,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+            last_drafted[seq_id] = (int32_t) dp.result->size();
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (!is_other && last_drafted[seq_id] > 0) {
+            const float rate = std::min(1.0f, (float) n_accepted / (float) last_drafted[seq_id]);
+            ema_acc[seq_id] = 0.75f * ema_acc[seq_id] + 0.25f * rate;
+            last_drafted[seq_id] = 0;
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
