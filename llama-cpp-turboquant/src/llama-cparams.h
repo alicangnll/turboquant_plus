@@ -21,6 +21,7 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    int32_t  nextn_draft_vocab  = 0; // 0 = full vocab; >0 = sliced MTP LM head rows
 
     float rope_freq_base;
     float rope_freq_scale;

@@ -2024,8 +2024,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
-    // Adaptive draft width ("draft as wide as pays"): per-sequence EMA acceptance rate
-    bool                 adaptive_width = false;
+    static float top1_prob_from_candidates(const llama_token_data_array * cur_p) {
+        if (!cur_p || cur_p->size == 0) {
+            return 0.0f;
+        }
+        if (cur_p->data[0].p > 0.0f && cur_p->data[0].p <= 1.0f) {
+            return cur_p->data[0].p;
+        }
+        const float max_l = cur_p->data[0].logit;
+        float sum = 0.0f;
+        const size_t n = std::min<size_t>(cur_p->size, 10);
+        for (size_t k = 0; k < n; ++k) {
+            sum += std::exp(cur_p->data[k].logit - max_l);
+        }
+        return sum > 0.0f ? (1.0f / sum) : 0.0f;
+    }
+
+    static constexpr int32_t AUTO_DV_FAST = 65536;
+
+    // Adaptive draft width ("draft as wide as pays") + auto adaptive MTP draft vocab slicing
+    bool                 adaptive_width   = false;
+    bool                 auto_draft_vocab = false;
+    int32_t              cur_draft_vocab  = 0;
+    std::vector<bool>    seq_full_vocab;
+    std::vector<int32_t> seq_high_recent;
+    std::vector<int32_t> seq_low_streak;
     std::vector<float>   ema_acc;
     std::vector<int32_t> last_drafted;
 
@@ -2109,6 +2132,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const char * env_amtp = std::getenv("TURBO_ADAPTIVE_MTP");
         adaptive_width = (this->params.n_max >= 3 && this->params.p_min <= 0.0f && !(env_amtp && env_amtp[0] == '0'));
+        // Adaptive draft vocab slicing (default ON for large vocabs > 65536 like Qwen4's 248K):
+        // Uses fast 65K draft LM head for ASCII/Code/JSON/Math, and automatically widens to full vocab
+        // whenever Turkish/CJK/multilingual token IDs (>= 65536) appear. Target verification is always full-vocab exact.
+        const int32_t n_vocab_dft = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+        const char * env_dv = std::getenv("TURBO_MTP_DRAFT_VOCAB");
+        const bool dv_env_off = (env_dv && env_dv[0] == '0' && env_dv[1] == '\0');
+        const bool dv_env_fixed = (env_dv && !dv_env_off && std::strcmp(env_dv, "auto") != 0);
+        auto_draft_vocab = (!dv_env_off && !dv_env_fixed && n_vocab_dft > AUTO_DV_FAST + 8192);
+        seq_full_vocab.assign(n_seq, false);
+        seq_high_recent.assign(n_seq, 0);
+        seq_low_streak.assign(n_seq, 0);
+
         ema_acc.assign(n_seq, 0.65f);
         last_drafted.assign(n_seq, 0);
 
@@ -2147,6 +2182,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             ema_acc[seq_id]      = 0.65f;
             last_drafted[seq_id] = 0;
+
+            if (auto_draft_vocab) {
+                const int32_t n_p = (int32_t) prompt.size();
+                const int32_t scan = std::min<int32_t>(n_p, 64);
+                int32_t n_high = 0;
+                for (int32_t j = n_p - scan; j < n_p; ++j) {
+                    if (prompt[j] >= AUTO_DV_FAST) {
+                        ++n_high;
+                    }
+                }
+                const bool need_full = (scan > 0 && n_high * 20 >= scan); // >= 5% non-ASCII/high-ID tokens
+                seq_full_vocab[seq_id]  = need_full;
+                seq_high_recent[seq_id] = need_full ? 8 : 0;
+                seq_low_streak[seq_id]  = 0;
+            }
         }
 
         const int32_t N = (int32_t) prompt.size();
@@ -2176,6 +2226,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.size();
+
+        // Track recent token IDs per sequence to dynamically widen/narrow MTP draft vocab
+        if (auto_draft_vocab) {
+            for (int k = 0; k < n_tokens; ++k) {
+                const auto & t = batch_in.tokens[k];
+                const llama_seq_id s = t.seq_id;
+                if (t.id == LLAMA_TOKEN_NULL || s < 0 || s >= (llama_seq_id) n_seq) {
+                    continue;
+                }
+                if (t.id >= AUTO_DV_FAST) {
+                    seq_high_recent[s] = std::min(16, seq_high_recent[s] + 4);
+                    seq_low_streak[s]  = 0;
+                    if (!seq_full_vocab[s] && seq_high_recent[s] >= 6) {
+                        seq_full_vocab[s] = true;
+                    }
+                } else if (t.id >= 0) {
+                    if (seq_high_recent[s] > 0) {
+                        --seq_high_recent[s];
+                    }
+                    ++seq_low_streak[s];
+                    if (seq_full_vocab[s] && seq_low_streak[s] >= 32) {
+                        seq_full_vocab[s] = false;
+                    }
+                }
+            }
+        }
 
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
@@ -2322,11 +2398,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
 
+        int32_t desired_dv = AUTO_DV_FAST;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
             if (!dp.drafting) {
                 continue;
+            }
+
+            if (auto_draft_vocab && seq_full_vocab[seq_id]) {
+                desired_dv = 0;
             }
 
             n_drafting++;
@@ -2354,6 +2435,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
             }
+        }
+
+        if (auto_draft_vocab && n_drafting > 0 && desired_dv != cur_draft_vocab) {
+            cur_draft_vocab = desired_dv;
+            llama_set_nextn_draft_vocab(ctx_dft, desired_dv);
         }
 
         int i = 0;
@@ -2407,8 +2493,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
+                const float p_top = top1_prob_from_candidates(cur_p);
+
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (params.p_min > 0.0f && p_top < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2434,9 +2522,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // Adaptive width gate: decide before paying for the next draft step + verify row.
                 if (adaptive_width && !dp.result_q) {
-                    const float p_top = cur_p->data[0].p;
-                    const int   n_cur = (int) result.size();
-                    const bool  stop_early =
+                    const int n_cur = (int) result.size();
+                    const bool stop_early =
                         (n_cur == 1 && p_top < 0.30f) ||
                         (n_cur == 2 && (p_top < 0.78f || ema_acc[seq_id] < 0.66f)) ||
                         (n_cur >= 3 && (p_top < 0.90f || ema_acc[seq_id] < 0.78f));

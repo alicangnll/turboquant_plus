@@ -2045,6 +2045,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_nextn_draft_vocab(int32_t n_vocab) {
+    cparams.nextn_draft_vocab = n_vocab;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -2822,7 +2826,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const int64_t n_cols = t_logits->ne[0];
+                if (n_cols == n_vocab) {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                } else {
+                    GGML_ASSERT(n_cols > 0 && n_cols < n_vocab);
+                    for (int64_t r = 0; r < n_outputs; ++r) {
+                        float * row_dst = logits_out + r*n_vocab;
+                        std::fill(row_dst + n_cols, row_dst + n_vocab, -INFINITY);
+                        ggml_backend_tensor_get_async(backend_res, t_logits, row_dst,
+                                (size_t) r * (size_t) n_cols * sizeof(float),
+                                (size_t) n_cols * sizeof(float));
+                    }
+                }
             }
         }
 
@@ -5317,6 +5333,10 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_nextn_draft_vocab(llama_context * ctx, int32_t n_vocab) {
+    ctx->set_nextn_draft_vocab(n_vocab);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

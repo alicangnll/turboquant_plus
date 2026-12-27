@@ -756,7 +756,27 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    ggml_tensor * output_w = model.output;
+    int64_t dv = cparams.nextn_draft_vocab;
+    if (const char * env_dv = std::getenv("TURBO_MTP_DRAFT_VOCAB")) {
+        if (env_dv[0] == '0' && env_dv[1] == '\0') {
+            dv = 0;
+        } else if (std::strcmp(env_dv, "auto") != 0) {
+            dv = std::strtoll(env_dv, nullptr, 10);
+        }
+    }
+    if (dv >= 1024 && dv < output_w->ne[1] &&
+        loras->empty() &&
+        (!hdmd || hdmd->rot.find(output_w) == hdmd->rot.end()) &&
+        get_weight_scale(output_w) == nullptr &&
+        get_input_scale(output_w) == nullptr) {
+        const int64_t dv_aligned = (dv / 256) * 256;
+        if (dv_aligned >= 1024 && dv_aligned < output_w->ne[1]) {
+            output_w = ggml_view_2d(ctx0, output_w, output_w->ne[0], dv_aligned, output_w->nb[1], 0);
+        }
+    }
+
+    cur = build_lora_mm(output_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

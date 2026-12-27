@@ -996,6 +996,9 @@ struct llm_graph_params {
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
             return false;
         }
+        if (cparams.nextn_draft_vocab != other.cparams.nextn_draft_vocab) {
+            return false;
+        }
 
         return
             cparams.embeddings              == other.cparams.embeddings              &&

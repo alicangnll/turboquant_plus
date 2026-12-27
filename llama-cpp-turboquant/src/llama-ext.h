@@ -41,6 +41,9 @@ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 
+// Slice MTP draft LM head to the first n_vocab rows (0 = full vocab). Target verification remains full-vocab exact.
+LLAMA_API void llama_set_nextn_draft_vocab(struct llama_context * ctx, int32_t n_vocab);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
