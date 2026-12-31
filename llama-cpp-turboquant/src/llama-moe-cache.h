@@ -86,6 +86,9 @@ public:
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 
+    // optional opt-in cache-aware router bias tensor [n_expert] on device (TURBO_MOE_CACHE_BIAS), nullptr when disabled
+    ggml_tensor * get_cache_bias(const llm_graph_context & g, int32_t il, int64_t n_tokens) const;
+
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 

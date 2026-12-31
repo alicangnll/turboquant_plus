@@ -2,6 +2,9 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
+#include <cstring>
+
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
@@ -219,8 +222,29 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         throw std::runtime_error("missing NemoChonk weights for the requested context");
     }
     auto * inp = build_inp_mem_hybrid();
-    auto * ids = build_inp_out_ids();
+    const char * env_so = std::getenv("TURBO_MTP_STATE_ONLY");
+    const bool allow_state_only = !(env_so && env_so[0] == '0');
+    const bool state_only = draft && allow_state_only && n_outputs == 0 && inp->get_attn() != nullptr && cparams.embeddings_nextn_masked;
+
+    ggml_tensor * ids = nullptr;
+    if (state_only) {
+        class llm_graph_input_mtp_state_only : public llm_graph_input_i {
+        public:
+            void set_input(const llama_ubatch * /*ubatch*/) override {}
+            bool can_reuse(const llm_graph_params & p) override {
+                return p.n_outputs == 0;
+            }
+        };
+        res->add_input(std::make_unique<llm_graph_input_mtp_state_only>());
+    } else {
+        ids = build_inp_out_ids();
+    }
+
     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
+    if (x == nullptr) {
+        // state-only MTP catch-up/prefill: KV + indexer keys already written
+        return;
+    }
     if (crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
@@ -230,7 +254,30 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+
+    ggml_tensor * output_w = model.output;
+    if (draft) {
+        // Mistral 262K Tekken tokenizer places common Python/ASCII tokens > 65K,
+        // so only slice NemoChonk's MTP LM head when explicitly requested via TURBO_MTP_DRAFT_VOCAB=<N>.
+        int64_t dv = 0;
+        if (const char * env_dv = std::getenv("TURBO_MTP_DRAFT_VOCAB")) {
+            if (std::strcmp(env_dv, "auto") != 0 && !(env_dv[0] == '0' && env_dv[1] == '\0')) {
+                dv = std::strtoll(env_dv, nullptr, 10);
+            }
+        }
+        if (dv >= 1024 && dv < output_w->ne[1] &&
+            loras->empty() &&
+            (!hdmd || hdmd->rot.find(output_w) == hdmd->rot.end()) &&
+            get_weight_scale(output_w) == nullptr &&
+            get_input_scale(output_w) == nullptr) {
+            const int64_t dv_aligned = (dv / 256) * 256;
+            if (dv_aligned >= 1024 && dv_aligned < output_w->ne[1]) {
+                output_w = ggml_view_2d(ctx0, output_w, output_w->ne[0], dv_aligned, output_w->nb[1], 0);
+            }
+        }
+    }
+
+    res->t_logits = build_lora_mm(output_w, x);
     cb(res->t_logits, "result_output", -1);
 }
 
@@ -300,6 +347,45 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0));
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+
+    // State-only MTP fast path: when n_outputs == 0 (prefill & catch-up), write only
+    // MQA K/V and indexer K into cache and skip Q, indexer scoring, FlashAttention, wo, MoE, and LM head.
+    const char * env_so = std::getenv("TURBO_MTP_STATE_ONLY");
+    const bool allow_state_only = !(env_so && env_so[0] == '0');
+    if (allow_state_only && n_outputs == 0 && inp->get_attn() != nullptr && cparams.embeddings_nextn_masked) {
+        auto * attn = inp->get_attn();
+        const auto * mctx_cur = attn->mctx;
+
+        // 1. Indexer K write only
+        if (const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx()) {
+            auto * idx_k = build_lora_mm(l.indexer_attn_k, cur);
+            idx_k = build_norm(idx_k, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+            idx_k = ggml_reshape_3d(ctx0, idx_k, hparams.indexer_head_size, 1, n_tokens);
+            ggml_build_forward_expand(gf, cache->cpy_k(ctx0, idx_k, attn->get_k_idxs(), il));
+        }
+
+        // 2. MQA K/V write only (with TurboQuant Hadamard rotation + KV scaling)
+        auto * k_cur = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+        auto * v_cur = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+        if (attn->self_k_rot[il]) {
+            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, attn->self_k_rot[il]);
+        }
+        if (attn->self_v_rot[il]) {
+            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, attn->self_v_rot[il]);
+        }
+        if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+            k_cur = ggml_div(ctx0, k_cur, scale);
+        }
+        if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+            v_cur = ggml_div(ctx0, v_cur, scale);
+        }
+        ggml_build_forward_expand(gf, v_cur);
+        ggml_build_forward_expand(gf, k_cur);
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, attn->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, attn->get_v_idxs(), il));
+        return nullptr;
+    }
+
     auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;

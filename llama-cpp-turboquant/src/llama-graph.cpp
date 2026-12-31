@@ -605,7 +605,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        reps[s] = (int32_t) (n_rep * n_rep_mult);
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
@@ -2508,6 +2508,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (exp_probs_b != nullptr) {
         selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
+    }
+
+    if (moe_cache != nullptr) {
+        if (ggml_tensor * cache_bias = moe_cache->get_cache_bias(*this, il, n_tokens)) {
+            selection_probs = ggml_add(ctx0, selection_probs, cache_bias);
+            cb(selection_probs, "ffn_moe_cache_biased", il);
+        }
     }
 
     // llama4 doesn't have exp_probs_b, and sigmoid is only used after top_k
@@ -4449,8 +4456,9 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         const int64_t n_conv_r = hparams.ssm_d_conv - 1;
         const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
 
-        inp->n_conv = std::max(n_conv_r, n_conv_p);
-        inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_conv     = std::max(n_conv_r, n_conv_p);
+        inp->n_pend     = cparams.n_rs_seq + 1;
+        inp->n_rep_mult = std::max<int64_t>(1, (int64_t) hparams.ssm_householder_count);
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);

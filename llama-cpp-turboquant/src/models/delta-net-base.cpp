@@ -211,9 +211,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_pend       = cparams.n_rs_seq + 1;
+    const int64_t r            = std::max<int64_t>(1, (int64_t) hparams.ssm_householder_count);
+    const int64_t n_pend       = (cparams.n_rs_seq + 1) * r;
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_steps      = k->ne[2];
 
     const int64_t S_k = k->ne[0];
     const int64_t H_k = k->ne[1];
@@ -247,9 +249,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
-    // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
+    // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend steps
     const auto store_inputs = [&]() {
-        const int64_t n_st = std::min(n_seq_tokens, n_pend);
+        const int64_t n_st = std::min(n_steps, n_pend);
 
         const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
             ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
@@ -264,19 +266,19 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         store(b, cgb, n_pend);
     };
 
-    // the gdn op replays the kept pending tokens, then runs the new tokens
+    // the gdn op replays the kept pending steps, then runs the new steps
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
-    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_steps, n_seqs,
             ggml_row_size(result->type, S_v),
             ggml_row_size(result->type, S_v*H_v),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens), 0);
+            ggml_row_size(result->type, S_v*H_v*n_steps), 0);
     cb(output, "attn_output", il);
 
     // keep: the state after the replay, else the final state
     ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
             ggml_row_size(result->type, hparams.n_embd_s()),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+            ggml_row_size(result->type, S_v*H_v*n_steps*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
     store_inputs();
