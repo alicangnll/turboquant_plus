@@ -1187,8 +1187,9 @@ struct llama_moe_cache::impl {
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
-        ggml_tensor * dev_cache_bias = nullptr; // F32 [n_expert] on device, opt-in TURBO_MOE_CACHE_BIAS
-        ggml_tensor * dev_slot_map   = nullptr; // I32 [1, n_expert] on device, for zero-sync warm-lock mode
+        ggml_tensor * dev_cache_bias      = nullptr; // F32 [n_expert] on device, opt-in TURBO_MOE_CACHE_BIAS
+        ggml_tensor * dev_cache_bias_soft = nullptr; // F32 [n_expert] on device, soft bias during unlocked refresh
+        ggml_tensor * dev_slot_map        = nullptr; // I32 [1, n_expert] on device, for zero-sync warm-lock mode
         int32_t       n_cached       = 0;       // cached experts currently resident for this layer
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
@@ -1237,8 +1238,13 @@ struct llama_moe_cache::impl {
 
     float    cpu_share = 0.0f;
     float    cache_bias_val = 0.0f;
+    float    cache_refresh_bias = 0.0f;
     int32_t  cache_warm_min = 0;
+    int32_t  cache_refresh_n = 0;
+    int32_t  cache_refresh_init = 2;
     bool     cache_zero_sync = false;
+    int32_t  first_cached_il = -1;
+    mutable uint64_t decode_step = 0;
     std::vector<float> bias_tmp;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
@@ -1508,9 +1514,15 @@ struct llama_moe_cache::impl {
         if (const char * env_warm = std::getenv("TURBO_MOE_CACHE_WARM_MIN"); env_warm != nullptr && *env_warm != '\0') {
             cache_warm_min = std::max(0, atoi(env_warm));
         }
+        if (const char * env_ref = std::getenv("TURBO_MOE_CACHE_REFRESH_N"); env_ref != nullptr && *env_ref != '\0') {
+            cache_refresh_n = std::max(0, atoi(env_ref));
+        }
+        if (const char * env_rb = std::getenv("TURBO_MOE_CACHE_REFRESH_BIAS"); env_rb != nullptr && *env_rb != '\0') {
+            cache_refresh_bias = std::max(0.0f, (float) atof(env_rb));
+        }
         if (cache_bias_val > 0.0f) {
-            LLAMA_LOG_INFO("%s: TURBO_MOE_CACHE_BIAS=%.3f (zero_sync=%s, warm_min=%d)\n", __func__,
-                (double) cache_bias_val, cache_zero_sync ? "on" : "off", cache_warm_min);
+            LLAMA_LOG_INFO("%s: TURBO_MOE_CACHE_BIAS=%.3f (zero_sync=%s, warm_min=%d, refresh_n=%d, refresh_bias=%.3f)\n", __func__,
+                (double) cache_bias_val, cache_zero_sync ? "on" : "off", cache_warm_min, cache_refresh_n, (double) cache_refresh_bias);
         }
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
             trace = fopen(path, "wb");
@@ -1550,7 +1562,7 @@ struct llama_moe_cache::impl {
             }
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
             if (cache_bias_val > 0.0f) {
-                n_tensors[g.id] += 2*g.layers.size(); // dev_cache_bias + dev_slot_map per layer
+                n_tensors[g.id] += 3*g.layers.size(); // dev_cache_bias + dev_cache_bias_soft + dev_slot_map per layer
             }
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
@@ -1593,6 +1605,9 @@ struct llama_moe_cache::impl {
                 g.scale_banks.push_back(scale_banks);
             }
             for (int32_t il : g.layers) {
+                if (first_cached_il < 0 || il < first_cached_il) {
+                    first_cached_il = il;
+                }
                 layer & l = layers[il];
                 l.ig      = (int32_t) ig;
                 std::vector<llama_moe_cache_scales> scales;
@@ -1632,6 +1647,8 @@ struct llama_moe_cache::impl {
                 if (cache_bias_val > 0.0f) {
                     l.dev_cache_bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
                     ggml_format_name(l.dev_cache_bias, "moe_cache.bias-%d", il);
+                    l.dev_cache_bias_soft = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
+                    ggml_format_name(l.dev_cache_bias_soft, "moe_cache.bias_soft-%d", il);
                     l.dev_slot_map = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.dev_slot_map, "moe_cache.dev_slot_map-%d", il);
                 }
@@ -1703,8 +1720,9 @@ struct llama_moe_cache::impl {
                 layers[il].slot_map      = layers[pil].slot_map;
                 layers[il].slot_map_cpu  = layers[pil].slot_map_cpu;
                 layers[il].cpu_map       = layers[pil].cpu_map;
-                layers[il].dev_cache_bias = layers[pil].dev_cache_bias;
-                layers[il].dev_slot_map   = layers[pil].dev_slot_map;
+                layers[il].dev_cache_bias      = layers[pil].dev_cache_bias;
+                layers[il].dev_cache_bias_soft = layers[pil].dev_cache_bias_soft;
+                layers[il].dev_slot_map        = layers[pil].dev_slot_map;
             }
         }
 
@@ -2754,6 +2772,13 @@ struct llama_moe_cache::impl {
         if (!cache_zero_sync || g.n_slots == 0 || !g.host) {
             return false;
         }
+        if (cache_refresh_n > 0) {
+            // Keep unlocked for the first cache_refresh_init decode steps after any prefill and on every refresh_n-th step
+            // so domain switches (e.g. EN -> TR) and </think> exit experts always enter the GPU cache.
+            if (decode_step < (uint64_t) cache_refresh_init || (decode_step % (uint64_t) cache_refresh_n) == 0) {
+                return false;
+            }
+        }
         const int32_t wmin = group_warm_min(g);
         for (int32_t il : g.layers) {
             if (layers[il].n_cached < wmin) {
@@ -2780,6 +2805,12 @@ struct llama_moe_cache::impl {
             }
             gl.n_cached = cnt;
             ggml_backend_tensor_set(gl.dev_cache_bias, bias_tmp.data(), 0, (size_t) n_exp * sizeof(float));
+            if (gl.dev_cache_bias_soft != nullptr && cache_refresh_bias > 0.0f) {
+                for (int32_t e = 0; e < n_exp; ++e) {
+                    bias_tmp[e] = (s[e] < g.n_slots) ? cache_refresh_bias : 0.0f;
+                }
+                ggml_backend_tensor_set(gl.dev_cache_bias_soft, bias_tmp.data(), 0, (size_t) n_exp * sizeof(float));
+            }
             if (gl.dev_slot_map != nullptr) {
                 ggml_backend_tensor_set(gl.dev_slot_map, s, 0, (size_t) n_exp * sizeof(int32_t));
             }
@@ -2844,6 +2875,9 @@ struct llama_moe_cache::impl {
             if (l.dev_cache_bias != nullptr) {
                 bias_tmp.assign(g.lru.n_expert, 0.0f);
                 ggml_backend_tensor_set(l.dev_cache_bias, bias_tmp.data(), 0, (size_t) g.lru.n_expert * sizeof(float));
+                if (l.dev_cache_bias_soft != nullptr) {
+                    ggml_backend_tensor_set(l.dev_cache_bias_soft, bias_tmp.data(), 0, (size_t) g.lru.n_expert * sizeof(float));
+                }
             }
             if (l.dev_slot_map != nullptr) {
                 ggml_backend_tensor_set(l.dev_slot_map, slots, 0, ggml_nbytes(l.slot_map));
@@ -3279,6 +3313,30 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     // Warm-Lock Zero-Sync Metal mode (opt-in TURBO_MOE_CACHE_BIAS >= 10):
     // When all layers in the group are warm and n_tokens <= 8, read dev_slot_map directly on device
     // with zero graph splits, zero CPU syncs, and zero SSD reads.
+    if (pimpl->cache_zero_sync && pimpl->cache_refresh_n > 0 && il == pimpl->first_cached_il) {
+        if (selected_experts->ne[1] > impl::max_in_graph) {
+            // Prefill: reset decode_step so the first 3 decode steps after prefill refresh the cache
+            class prefill_reset_guard : public llm_graph_input_i {
+            public:
+                explicit prefill_reset_guard(const llama_moe_cache::impl * p) : p(p) {}
+                void set_input(const llama_ubatch * /*ubatch*/) override { p->decode_step = 0; }
+                bool can_reuse(const llm_graph_params & /*params*/) override { return true; }
+            private:
+                const llama_moe_cache::impl * p;
+            };
+            g.res->add_input(std::make_unique<prefill_reset_guard>(pimpl.get()));
+        } else {
+            class decode_step_guard : public llm_graph_input_i {
+            public:
+                explicit decode_step_guard(const llama_moe_cache::impl * p) : p(p) {}
+                void set_input(const llama_ubatch * /*ubatch*/) override { p->decode_step++; }
+                bool can_reuse(const llm_graph_params & /*params*/) override { return true; }
+            private:
+                const llama_moe_cache::impl * p;
+            };
+            g.res->add_input(std::make_unique<decode_step_guard>(pimpl.get()));
+        }
+    }
     const bool allow_warm_lock = ig >= 0 && pimpl->cache_zero_sync && selected_experts->ne[1] <= impl::max_in_graph && !pimpl->is_borrowed(ig) && cpu_map == nullptr;
     const bool warm_locked = allow_warm_lock && pimpl->group_is_warm_locked(pimpl->groups[ig]);
     if (allow_warm_lock) {
@@ -3408,7 +3466,10 @@ ggml_tensor * llama_moe_cache::get_cache_bias(const llm_graph_context & g, int32
             bool locked;
         };
         g.res->add_input(std::make_unique<bias_guard>(pimpl.get(), l.ig, locked));
-        return locked ? l.dev_cache_bias : nullptr;
+        if (locked) {
+            return l.dev_cache_bias;
+        }
+        return (pimpl->cache_refresh_bias > 0.0f) ? l.dev_cache_bias_soft : nullptr;
     }
     return l.dev_cache_bias;
 }
